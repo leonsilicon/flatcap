@@ -164,6 +164,27 @@ test("framework src exception is opt-in", async () => {
     allowSourceDirectory: true,
   });
 });
+test("package crates/ tree is always exempt like opt-in src/", async () => {
+  await expect(
+    "no-relative-imports",
+    'import "./x";',
+    [],
+    app.file("crates/my-crate/lib.ts"),
+  );
+  await expect(
+    "no-relative-imports",
+    'import "./x";',
+    ["relativeImport"],
+    app.file("rust/lib.ts"),
+  );
+  await expect(
+    "flat-package-files",
+    "",
+    ["nestedPackageFile"],
+    app.file("rust/nested.ts"),
+  );
+  await expect("flat-package-files", "", [], app.file("crates/my-crate/lib.ts"));
+});
 test("asset and dot folders skip source conventions", async () => {
   for (const folder of ["@assets/nested", ".storybook"])
     await expect("no-relative-imports", 'import "./x";', [], app.file(`${folder}/data.ts`));

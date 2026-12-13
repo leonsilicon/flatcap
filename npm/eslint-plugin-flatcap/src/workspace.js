@@ -74,7 +74,9 @@ export function environment(context) {
   const test =
     folders.includes("__tests__") ||
     (owner && segments(path.relative(packages, owner.dir)).includes("__tests__"));
-  const src = settings.allowSourceDirectory === true && folders[0] === "src";
+  const src =
+    folders[0] === "crates" ||
+    (settings.allowSourceDirectory === true && folders[0] === "src");
   const wrapper =
     owner && inside(path.resolve(packages, settings.wrappersDir ?? "com/npmjs"), owner.dir);
   const detached =

@@ -88,7 +88,7 @@ settings: {
 }
 ```
 
-The `allowSourceDirectory` option preserves Haniverse's `src/` exception for flat files, relative imports, and underscore scripts. Package APIs and encapsulation remain checked. Framework adapters outside `packages/` are exempt from layout rules, but imports of Flatcap packages still respect encapsulation, declared dependencies, and public exports.
+The `allowSourceDirectory` option preserves Haniverse's `src/` exception for flat files, relative imports, and underscore scripts. A top-level `crates/` tree (Rust workspace members under `crates/<name>/`) always gets the same exemptions; no setting is required. Package APIs and encapsulation remain checked. Framework adapters outside `packages/` are exempt from layout rules, but imports of Flatcap packages still respect encapsulation, declared dependencies, and public exports.
 
 ## Workspace checks and caching
 
