@@ -84,7 +84,7 @@ settings: {
     scope: "@-",
     wrappersDir: "com/npmjs", // relative to packagesDir
     allowSourceDirectory: false, // opt in to framework src/ layouts
-    crateOwnerPrefix: "dev/improve", // omit from Cargo [package] names; default: none
+    crateOwnerPrefix: "org/example", // omit from Cargo [package] names; default: none
     allowRustSrcSubfolders: ["legacy/crate"], // migration allowlist; remove entries once src/ is flat
   },
 }

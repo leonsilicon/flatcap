@@ -687,22 +687,22 @@ test("rust workspace and stray Cargo.toml homes are validated from root config",
 });
 test("crateOwnerPrefix and nested rust packages", async () => {
   const nested = rustPkg(
-    "dev/improve/sample/window",
+    "org/example/sample/window",
     '[package]\nname = "sample-window"\nversion = "0.1.0"\n',
   );
-  workspaceCargo(["dev/improve/sample/window"]);
+  workspaceCargo(["org/example/sample/window"]);
   const messages = await lint("package-manifest", "", nested.probe, ESLint, {
-    crateOwnerPrefix: "dev/improve",
+    crateOwnerPrefix: "org/example",
   });
   assert.equal(messages.length, 0, JSON.stringify(messages));
   nested.crate = "sample-window";
   const child = rustPkg(
-    "dev/improve/sample/window/child",
+    "org/example/sample/window/child",
     '[package]\nname = "sample-window-child"\nversion = "0.1.0"\n',
   );
-  workspaceCargo(["dev/improve/sample/window", "dev/improve/sample/window/child"]);
+  workspaceCargo(["org/example/sample/window", "org/example/sample/window/child"]);
   const childMessages = await lint("package-manifest", "", child.probe, ESLint, {
-    crateOwnerPrefix: "dev/improve",
+    crateOwnerPrefix: "org/example",
   });
   assert.equal(childMessages.length, 0, JSON.stringify(childMessages));
 });
