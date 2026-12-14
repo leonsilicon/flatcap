@@ -80,6 +80,57 @@ function dependencyEntries(table) {
   return Object.entries(table);
 }
 
+function relativeFromRoot(env, targetPath) {
+  return path.relative(env.root, targetPath).replace(/\\/g, "/");
+}
+
+export function classifyWorkspaceDependency(env, key, spec) {
+  if (typeof spec === "string") return { kind: "catalog", key };
+  if (!isObject(spec)) return { kind: "catalog", key };
+  if (typeof spec.path !== "string") return { kind: "catalog", key };
+  const packageDir = path.resolve(env.root, spec.path);
+  const relPath = relativeFromRoot(env, packageDir);
+  if (!inside(env.packages, packageDir)) return { kind: "external-path", key, path: relPath };
+  const expectedName = expectedCrateName(env, packageDir);
+  const packageRename = typeof spec.package === "string" ? spec.package : undefined;
+  const crateName = packageRename ?? key;
+  return {
+    kind: "workspace-crate",
+    key,
+    path: relPath,
+    packageDir,
+    expectedName,
+    crateName,
+    packageRename,
+  };
+}
+
+export function buildRootWorkspaceCatalog(env) {
+  const rootCargo = readCargo(path.join(env.root, "Cargo.toml"));
+  const table = isObject(rootCargo?.workspace?.dependencies)
+    ? rootCargo.workspace.dependencies
+    : {};
+  const keys = new Set(Object.keys(table));
+  const entries = new Map();
+  const workspaceCrates = [];
+  for (const [key, spec] of Object.entries(table)) {
+    const entry = classifyWorkspaceDependency(env, key, spec);
+    entries.set(key, entry);
+    if (entry.kind === "workspace-crate") workspaceCrates.push(entry);
+  }
+  return { keys, entries, workspaceCrates };
+}
+
+function isRustFlatcapPackage(dir) {
+  return (
+    fs.existsSync(path.join(dir, "Cargo.toml")) && fs.existsSync(path.join(dir, "package.json"))
+  );
+}
+
+function workspaceEntryForMember(rootCatalog, memberPath) {
+  return rootCatalog.workspaceCrates.find((entry) => entry.path === memberPath) ?? null;
+}
+
 function crateRestriction(env, importerDir, crateName, crateToInfo) {
   const lib = normalizeCrateLibName(crateName);
   const target = crateToInfo.index.get(lib);
@@ -145,7 +196,7 @@ function scanSrcRust(dir, pathKey, allowSubfolders, problems) {
     );
 }
 
-export function rustPackageProblems(env, info, crateToInfo) {
+export function rustPackageProblems(env, info, crateToInfo, rootCatalog) {
   const problems = [];
   const cargoPath = path.join(info.dir, "Cargo.toml");
   if (!fs.existsSync(cargoPath)) return problems;
@@ -221,16 +272,25 @@ export function rustPackageProblems(env, info, crateToInfo) {
     for (const [depName, spec] of dependencyEntries(table)) {
       if (typeof spec === "string") continue;
       if (!isObject(spec)) continue;
-      if (spec.path !== undefined)
+      if (spec.path !== undefined) {
         problems.push(
           `${cargoRel}: dependency ${depName} must use ${depName}.workspace = true, not path`,
         );
-      if (spec.workspace === true) {
-        const violation = crateRestriction(env, info.dir, depName, crateToInfo);
-        if (violation) problems.push(`${cargoRel}: ${violation}`);
-        if (!crateToInfo.index.has(normalizeCrateLibName(depName)))
-          problems.push(`${cargoRel}: workspace dependency ${depName} is not a workspace crate`);
+        continue;
       }
+      if (spec.workspace !== true) continue;
+      if (!rootCatalog.keys.has(depName)) {
+        problems.push(
+          `${cargoRel}: workspace dependency ${depName} is missing from root [workspace.dependencies]`,
+        );
+        continue;
+      }
+      const rootEntry = rootCatalog.entries.get(depName);
+      if (rootEntry.kind !== "workspace-crate") continue;
+      const violation = crateRestriction(env, info.dir, rootEntry.crateName, crateToInfo);
+      if (violation) problems.push(`${cargoRel}: ${violation}`);
+      if (!crateToInfo.index.has(normalizeCrateLibName(rootEntry.crateName)))
+        problems.push(`${cargoRel}: workspace dependency ${depName} is not a workspace crate`);
     }
   }
 
@@ -267,7 +327,7 @@ export function walkStrayPackageCargo(env) {
   return problems;
 }
 
-export function rustWorkspaceProblems(env, rustPackages) {
+export function rustWorkspaceProblems(env, rustPackages, rootCatalog) {
   const problems = [];
   const rootCargoPath = path.join(env.root, "Cargo.toml");
   if (!rustPackages.length) return problems;
@@ -284,27 +344,27 @@ export function rustWorkspaceProblems(env, rustPackages) {
         : []
     ).map((m) => m.replace(/\\/g, "/")),
   );
-  const deps = isObject(rootCargo.workspace.dependencies) ? rootCargo.workspace.dependencies : {};
   for (const info of rustPackages) {
-    const member = path.relative(env.root, info.dir).replace(/\\/g, "/");
+    const member = relativeFromRoot(env, info.dir);
     if (!members.has(member))
       problems.push(`Cargo.toml: [workspace].members must include ${member}`);
-    const crateName = expectedCrateName(env, info.dir);
-    const entry = deps[crateName];
-    if (!isObject(entry) || typeof entry.path !== "string")
+    const depEntry = workspaceEntryForMember(rootCatalog, member);
+    if (!depEntry)
       problems.push(
-        `Cargo.toml: [workspace.dependencies].${crateName} must exist with path = "${member}"`,
-      );
-    else if (entry.path.replace(/\\/g, "/") !== member)
-      problems.push(
-        `Cargo.toml: [workspace.dependencies].${crateName}.path must be "${member}"`,
+        `Cargo.toml: [workspace.dependencies] must include path = "${member}" for the Rust package`,
       );
   }
-  for (const name of Object.keys(deps)) {
-    const lib = normalizeCrateLibName(name);
-    const pkg = rustPackages.find((p) => normalizeCrateLibName(expectedCrateName(env, p.dir)) === lib);
-    if (!pkg)
-      problems.push(`Cargo.toml: [workspace.dependencies].${name} does not match a Rust package`);
+  for (const entry of rootCatalog.workspaceCrates) {
+    if (!isRustFlatcapPackage(entry.packageDir))
+      problems.push(
+        `Cargo.toml: [workspace.dependencies].${entry.key} must point at a Rust Flatcap package (${entry.path})`,
+      );
+    const nameOk =
+      entry.key === entry.expectedName || entry.packageRename === entry.expectedName;
+    if (!nameOk)
+      problems.push(
+        `Cargo.toml: [workspace.dependencies].${entry.key} crate name must be ${entry.expectedName}`,
+      );
   }
   return problems;
 }
@@ -327,8 +387,8 @@ export function buildCrateIndex(env, packages) {
   return { index, collisions };
 }
 
-export function rustManifestProblems(env, info, crateToInfo) {
-  return rustPackageProblems(env, info, crateToInfo);
+export function rustManifestProblems(env, info, crateToInfo, rootCatalog) {
+  return rustPackageProblems(env, info, crateToInfo, rootCatalog);
 }
 
 export function hasPackageCargo(dir) {

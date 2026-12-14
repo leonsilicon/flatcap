@@ -18,6 +18,7 @@ import {
 } from "./workspace.js";
 import {
   buildCrateIndex,
+  buildRootWorkspaceCatalog,
   hasPackageCargo,
   rustManifestProblems,
   rustWorkspaceProblems,
@@ -304,7 +305,10 @@ export const rules = {
         const rustPackages = (fullWalk ? packages : env.allPackages()).filter((info) =>
           hasPackageCargo(info.dir),
         );
-        const workspaceProblems = fullWalk ? rustWorkspaceProblems(env, rustPackages) : [];
+        const rootCatalog = buildRootWorkspaceCatalog(env);
+        const workspaceProblems = fullWalk
+          ? rustWorkspaceProblems(env, rustPackages, rootCatalog)
+          : [];
         const strayProblems = fullWalk ? walkStrayPackageCargo(env) : [];
         const sharedProblems = [...workspaceProblems, ...strayProblems];
         if (sharedProblems.length)
@@ -314,7 +318,7 @@ export const rules = {
           });
         for (const info of packages) {
           const problems = manifestProblems(env, info);
-          problems.push(...rustManifestProblems(env, info, crateCatalog));
+          problems.push(...rustManifestProblems(env, info, crateCatalog, rootCatalog));
           if (info.name && names.get(info.name).length > 1)
             problems.push(`duplicate workspace name ${info.name}`);
           if (problems.length)

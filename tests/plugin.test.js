@@ -220,7 +220,7 @@ function rustPkg(location, cargoBody = "", npmPatch = {}) {
     crate,
   };
 }
-function workspaceCargo(locations) {
+function workspaceCargo(locations, extra = "") {
   const members = locations.map((loc) => `  "packages/${loc}"`).join(",\n");
   const deps = locations
     .map((loc) => {
@@ -233,7 +233,7 @@ function workspaceCargo(locations) {
     .join("\n\n");
   write(
     path.join(root, "Cargo.toml"),
-    `[workspace]\nmembers = [\n${members}\n]\n\n${deps}\n`,
+    `[workspace]\nmembers = [\n${members}\n]\n\n${deps}${extra ? `\n\n${extra}` : ""}\n`,
   );
 }
 test("flat files, nested packages, tests, and + export trees", async () => {
@@ -721,6 +721,82 @@ test("rust cargo privacy mirrors TypeScript boundaries", async () => {
   ]);
   const messages = await lint("package-manifest", "", consumer.probe);
   assert.match(messages.map((m) => m.message).join("\n"), /protected to @-\/org\.example\.privacy\.app/);
+});
+test("root workspace.dependencies registry catalog entries do not require Rust packages", async () => {
+  rustPkg("org/example/rust-catalog");
+  workspaceCargo(
+    ["org/example/rust-catalog"],
+    `[workspace.dependencies]
+serde = "1.0.219"
+
+[workspace.dependencies.rex-link]
+path = ".rex/link"`,
+  );
+  const messages = await lint("package-manifest", "", path.join(root, "eslint.config.js"));
+  const text = messages.map((m) => m.message).join("\n");
+  assert.ok(!text.includes("does not match a Rust package"), text);
+  assert.equal(
+    messages.filter((m) => m.message.includes("serde")).length,
+    0,
+    text,
+  );
+});
+test("root workspace.dependencies under packagesDir must point at Rust packages", async () => {
+  const dir = path.join(root, "packages/org/not-rust");
+  json(path.join(dir, "package.json"), { name: "@-/org.not-rust", type: "module" });
+  write(path.join(dir, "README.md"), "# @-/org.not-rust\n");
+  rustPkg("org/example/rust-valid");
+  write(
+    path.join(root, "Cargo.toml"),
+    `[workspace]
+members = [
+  "packages/org/example/rust-valid"
+]
+
+[workspace.dependencies.org-example-rust-valid]
+path = "packages/org/example/rust-valid"
+
+[workspace.dependencies.org-not-rust]
+path = "packages/org/not-rust"
+`,
+  );
+  const messages = await lint("package-manifest", "", path.join(root, "eslint.config.js"));
+  assert.match(messages.map((m) => m.message).join("\n"), /org-not-rust.*Rust Flatcap package/);
+});
+test("member workspace=true requires a root key; catalog keys skip crate privacy", async () => {
+  const user = rustPkg(
+    "org/example/rust-user",
+    `[package]
+name = "org-example-rust-user"
+version = "0.1.0"
+
+[dependencies]
+serde = { workspace = true }
+time = "0.3"
+`,
+  );
+  workspaceCargo(
+    ["org/example/rust-user"],
+    `[workspace.dependencies]
+serde = "1.0.219"`,
+  );
+  const ok = await lint("package-manifest", "", user.probe);
+  assert.equal(ok.length, 0, JSON.stringify(ok));
+  write(
+    user.file("Cargo.toml"),
+    `[package]
+name = "org-example-rust-user"
+version = "0.1.0"
+
+[dependencies]
+missing-from-root = { workspace = true }
+`,
+  );
+  const missing = await lint("package-manifest", "", user.probe);
+  assert.match(
+    missing.map((m) => m.message).join("\n"),
+    /missing-from-root.*missing from root \[workspace\.dependencies\]/,
+  );
 });
 test("allowRustSrcSubfolders migration list must be removed once flat", async () => {
   const flat = rustPkg("org/example/rust-flat-migrate");
