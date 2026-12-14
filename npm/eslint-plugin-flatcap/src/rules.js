@@ -16,6 +16,13 @@ import {
   fileExists,
   specifierVisitors,
 } from "./workspace.js";
+import {
+  buildCrateIndex,
+  hasPackageCargo,
+  rustManifestProblems,
+  rustWorkspaceProblems,
+  walkStrayPackageCargo,
+} from "./rust.js";
 
 function rule(description, messages, create) {
   return { meta: { type: "problem", docs: { description }, schema: [], messages }, create };
@@ -47,17 +54,20 @@ function validTarget(value) {
 function manifestProblems(env, info) {
   const problems = [];
   const manifest = info.manifest;
+  const rustPackage = hasPackageCargo(info.dir);
   if (!manifest) return ["package.json must contain a valid JSON object"];
   if (!reverseDnsName.test(info.name ?? ""))
     problems.push("name must be a scoped reverse-DNS name");
   if (info.name !== env.expectedName(info.dir))
     problems.push(`name must be ${env.expectedName(info.dir)}`);
   if (manifest.type !== "module") problems.push('type must be "module"');
-  if (!isObject(manifest.imports))
+  if (!rustPackage && !isObject(manifest.imports))
     problems.push("imports must be an object (an empty object is allowed)");
-  const main = exportEntry(manifest, ".");
-  if (!main.found || !main.targets.length)
-    problems.push('exports must expose a root entrypoint "."');
+  if (!rustPackage) {
+    const main = exportEntry(manifest, ".");
+    if (!main.found || !main.targets.length)
+      problems.push('exports must expose a root entrypoint "."');
+  }
   const readme = path.join(info.dir, "README.md");
   try {
     if (
@@ -100,9 +110,11 @@ function manifestProblems(env, info) {
   }
   const exports = manifest.exports;
   const entries =
-    isObject(exports) && Object.keys(exports).some((key) => key.startsWith("."))
-      ? Object.entries(exports)
-      : [[".", exports]];
+    exports === undefined && rustPackage
+      ? []
+      : isObject(exports) && Object.keys(exports).some((key) => key.startsWith("."))
+        ? Object.entries(exports)
+        : [[".", exports]];
   for (const [key, value] of entries) {
     if (key !== "." && !key.startsWith("./")) problems.push(`invalid exports key ${key}`);
     if (!validTarget(value)) problems.push(`exports[${key}] has an invalid target`);
@@ -287,8 +299,22 @@ export const rules = {
           if (names.has(info.name)) names.get(info.name).push(info.dir);
           else names.set(info.name, [info.dir]);
         }
+        const fullWalk = path.dirname(env.filename) === env.root;
+        const crateCatalog = buildCrateIndex(env, fullWalk ? packages : env.allPackages());
+        const rustPackages = (fullWalk ? packages : env.allPackages()).filter((info) =>
+          hasPackageCargo(info.dir),
+        );
+        const workspaceProblems = fullWalk ? rustWorkspaceProblems(env, rustPackages) : [];
+        const strayProblems = fullWalk ? walkStrayPackageCargo(env) : [];
+        const sharedProblems = [...workspaceProblems, ...strayProblems];
+        if (sharedProblems.length)
+          report(context, node, "invalidManifest", {
+            manifest: "Cargo.toml",
+            detail: sharedProblems.join("; "),
+          });
         for (const info of packages) {
           const problems = manifestProblems(env, info);
+          problems.push(...rustManifestProblems(env, info, crateCatalog));
           if (info.name && names.get(info.name).length > 1)
             problems.push(`duplicate workspace name ${info.name}`);
           if (problems.length)

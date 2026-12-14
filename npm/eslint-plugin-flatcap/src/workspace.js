@@ -70,13 +70,16 @@ export function environment(context) {
   const managed = owner !== null && inside(packages, owner.dir);
   const relative = owner ? path.relative(owner.dir, filename) : "";
   const folders = segments(path.dirname(relative));
-  const ignored = folders.some((s) => s.startsWith("@") || (s.startsWith(".") && s !== "."));
+  const ignored = folders.some(
+    (s) => s.startsWith("@") || (s.startsWith(".") && s !== ".") || s === "generated",
+  );
   const test =
     folders.includes("__tests__") ||
     (owner && segments(path.relative(packages, owner.dir)).includes("__tests__"));
+  const ownerHasCargo =
+    owner !== null && fs.existsSync(path.join(owner.dir, "Cargo.toml"));
   const src =
-    folders[0] === "crates" ||
-    (settings.allowSourceDirectory === true && folders[0] === "src");
+    settings.allowSourceDirectory === true && folders[0] === "src" && !ownerHasCargo;
   const wrapper =
     owner && inside(path.resolve(packages, settings.wrappersDir ?? "com/npmjs"), owner.dir);
   const detached =
@@ -119,7 +122,7 @@ export function environment(context) {
         // Do not traverse symlinks, generated output, fixtures, or package asset trees.
         if (
           entry.isDirectory() &&
-          !["node_modules", "dist", "build", "coverage", "+"].includes(entry.name) &&
+          !["node_modules", "dist", "build", "coverage", "+", "generated"].includes(entry.name) &&
           !/^[.@]/.test(entry.name)
         )
           visit(path.join(dir, entry.name));

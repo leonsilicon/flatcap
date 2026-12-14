@@ -64,7 +64,7 @@ JavaScript/TypeScript Oxlint configs can spread `flatcap.configs.oxlint` instead
 
 By default `packages/org/example/button` must declare `@-/org.example.button`. A leading `+` on a directory marks a detached package and is omitted from its name. Packages use `type: module`, an `imports` object, a public root export, and a README headed with the exact package name. Dependencies on other Flatcap packages use `workspace:` versions.
 
-Code stays beside its manifest. Nested packages, `__tests__/`, `@assets/`, dot folders, and a `+/` public export tree are supported. Tests may use relative imports within their owning package; they still respect dependency declarations and package boundaries. Asset and dot folders skip file/import conventions.
+Code stays beside its manifest. Nested packages, `__tests__/`, `@assets/`, `generated/`, dot folders, and a `+/` public export tree are supported. Tests may use relative imports within their owning package; they still respect dependency declarations and package boundaries. Asset, generated, and dot folders skip file/import conventions.
 
 `_` package segments protect a subtree to its parent scope. `__` segments restrict consumption to the parent package. Descendant implementation packages can own their own nested helpers; sibling packages cannot bypass an outer private boundary using a deeper `_` segment. A detached package, including its descendants, cannot consume protected or private packages. Self-imports are allowed.
 
@@ -84,11 +84,28 @@ settings: {
     scope: "@-",
     wrappersDir: "com/npmjs", // relative to packagesDir
     allowSourceDirectory: false, // opt in to framework src/ layouts
+    crateOwnerPrefix: "dev/improve", // omit from Cargo [package] names; default: none
+    allowRustSrcSubfolders: ["legacy/crate"], // migration allowlist; remove entries once src/ is flat
   },
 }
 ```
 
-The `allowSourceDirectory` option preserves Haniverse's `src/` exception for flat files, relative imports, and underscore scripts. A top-level `crates/` tree (Rust workspace members under `crates/<name>/`) always gets the same exemptions; no setting is required. Package APIs and encapsulation remain checked. Framework adapters outside `packages/` are exempt from layout rules, but imports of Flatcap packages still respect encapsulation, declared dependencies, and public exports.
+The `allowSourceDirectory` option preserves Haniverse's `src/` exception for flat TypeScript in packages **without** a `Cargo.toml`. Packages that ship Rust use a flat `src/` tree for `.rs` sources only; the same directory name must not hold TypeScript unless `allowSourceDirectory` is enabled on a package with no `Cargo.toml`. Package APIs and encapsulation remain checked. Framework adapters outside `packages/` are exempt from layout rules, but imports of Flatcap packages still respect encapsulation, declared dependencies, and public exports.
+
+## Rust packages
+
+A Flatcap package may pair `package.json` with `Cargo.toml`. Rust sources live in a **flat** `src/` directory (`lib.rs`, `grab.rs`, …). `build.rs` sits beside `Cargo.toml`. Integration tests and benches live in `__tests__/` and must be declared with `[[test]]` / `[[bench]]` and `path`. Packages must not use `tests/`, `benches/`, `examples/`, or `crates/` directories.
+
+`package-manifest` enforces Rust layout during the manifest walk (including packages with no TypeScript):
+
+- **Home:** `[package]` `Cargo.toml` files under `packagesDir` must sit beside `package.json`.
+- **Name:** `[package].name` matches the package path under `packagesDir`, minus `crateOwnerPrefix`, with segments joined by `-`. Library-name collisions after normalising `-` and `_` are errors. Custom `[lib] name` overrides are rejected.
+- **`src/`:** Only in packages with `Cargo.toml`; flat unless the package path is listed in `allowRustSrcSubfolders` during migration (remove the entry once `src/` is flat).
+- **Workspace:** The repository root `Cargo.toml` lists every Rust package in `[workspace].members` and `[workspace.dependencies]` with matching `path` entries. Workspace crate dependencies use `name.workspace = true`, never `path`.
+- **Privacy:** `_` / `__` segment rules and detached-package restrictions apply to `workspace = true` Cargo dependencies the same way they apply to TypeScript imports.
+- **Manifest:** Rust packages may omit TypeScript `imports` and a root `exports` entry; README title and npm package name rules still apply.
+
+Mixed packages may keep optional `+.ts` and `imports` when they also ship a crate.
 
 ## Workspace checks and caching
 

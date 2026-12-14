@@ -9,6 +9,10 @@ export interface FlatcapSettings {
   wrappersDir?: string;
   /** Permit a framework src/ tree; default: false. */
   allowSourceDirectory?: boolean;
+  /** Path prefix under packagesDir omitted from Cargo [package] names; default: none. */
+  crateOwnerPrefix?: string;
+  /** Package paths (relative to packagesDir) temporarily allowed nested Rust src/ trees. */
+  allowRustSrcSubfolders?: string[];
 }
 export interface FlatcapRule {
   meta: {

@@ -164,31 +164,78 @@ test("framework src exception is opt-in", async () => {
     allowSourceDirectory: true,
   });
 });
-test("package crates/ tree is always exempt like opt-in src/", async () => {
-  await expect(
-    "no-relative-imports",
-    'import "./x";',
-    [],
-    app.file("crates/my-crate/lib.ts"),
-  );
+test("crates/ is not an exempt Rust layout", async () => {
   await expect(
     "no-relative-imports",
     'import "./x";',
     ["relativeImport"],
-    app.file("rust/lib.ts"),
+    app.file("crates/my-crate/lib.ts"),
   );
   await expect(
     "flat-package-files",
     "",
     ["nestedPackageFile"],
-    app.file("rust/nested.ts"),
+    app.file("crates/my-crate/lib.ts"),
   );
-  await expect("flat-package-files", "", [], app.file("crates/my-crate/lib.ts"));
+});
+test("TypeScript in rust src/ is not a framework src/ exception", async () => {
+  const mixed = pkg("org/example/rust-mixed");
+  write(
+    mixed.file("Cargo.toml"),
+    '[package]\nname = "org-example-rust-mixed"\nversion = "0.1.0"\n',
+  );
+  write(mixed.file("src/lib.rs"), "pub fn hi() {}\n");
+  await expect("no-relative-imports", 'import "./x";', ["relativeImport"], mixed.file("src/lib.ts"));
+  await expect("flat-package-files", "", ["nestedPackageFile"], mixed.file("src/lib.ts"));
 });
 test("asset and dot folders skip source conventions", async () => {
-  for (const folder of ["@assets/nested", ".storybook"])
+  for (const folder of ["@assets/nested", ".storybook", "generated/output"])
     await expect("no-relative-imports", 'import "./x";', [], app.file(`${folder}/data.ts`));
 });
+function rustPkg(location, cargoBody = "", npmPatch = {}) {
+  const dir = path.join(root, "packages", location);
+  const name = `@-/${location
+    .split("/")
+    .map((s) => s.replace(/^[+@]/, ""))
+    .join(".")}`;
+  const crate =
+    cargoBody.match(/name\s*=\s*"([^"]+)"/)?.[1] ??
+    location
+      .split("/")
+      .map((s) => s.replace(/^[+@]/, ""))
+      .join("-");
+  json(path.join(dir, "package.json"), { name, type: "module", ...npmPatch });
+  write(path.join(dir, "README.md"), `# ${name}\n`);
+  write(
+    path.join(dir, "Cargo.toml"),
+  cargoBody || `[package]\nname = "${crate}"\nversion = "0.1.0"\n`,
+  );
+  write(path.join(dir, "src/lib.rs"), "pub fn ok() {}\n");
+  const probe = write(path.join(dir, "probe.ts"), "export {};\n");
+  return {
+    dir,
+    name,
+    probe,
+    file: (rel = "probe.ts") => path.join(dir, rel),
+    crate,
+  };
+}
+function workspaceCargo(locations) {
+  const members = locations.map((loc) => `  "packages/${loc}"`).join(",\n");
+  const deps = locations
+    .map((loc) => {
+      const crate = loc
+        .split("/")
+        .map((s) => s.replace(/^[+@]/, ""))
+        .join("-");
+      return `[workspace.dependencies.${crate}]\npath = "packages/${loc}"`;
+    })
+    .join("\n\n");
+  write(
+    path.join(root, "Cargo.toml"),
+    `[workspace]\nmembers = [\n${members}\n]\n\n${deps}\n`,
+  );
+}
 test("flat files, nested packages, tests, and + export trees", async () => {
   await expect("flat-package-files", "", [], app.file());
   await expect("flat-package-files", "", ["nestedPackageFile"], app.file("nested/orphan.ts"));
@@ -596,6 +643,93 @@ test("Oxlint multi-file checks never reuse another file's package or entrypoint 
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test("rust-only package omits TypeScript exports and imports", async () => {
+  const only = rustPkg("org/example/rust-only");
+  workspaceCargo(["org/example/rust-only"]);
+  const messages = await lint("package-manifest", "", only.probe);
+  assert.equal(messages.length, 0, JSON.stringify(messages));
+  assert.ok(
+    !messages.some((m) => m.message.includes("exports must expose")),
+  );
+});
+test("rust manifest enforces crate name, layout, workspace deps, and tests", async () => {
+  const bad = rustPkg(
+    "org/example/rust-bad",
+    '[package]\nname = "wrong"\nversion = "0.1.0"\n\n[dependencies]\npeer = { path = "../peer" }\n',
+  );
+  write(bad.file("src/nested/mod.rs"), "");
+  write(bad.file("src/bad.ts"), "");
+  write(bad.file("tests/integration.rs"), "");
+  write(bad.file("__tests__/smoke.rs"), "fn main() {}\n");
+  const peer = rustPkg("org/example/peer");
+  workspaceCargo(["org/example/rust-bad", "org/example/peer"]);
+  const messages = await lint("package-manifest", "", bad.probe);
+  const text = messages.map((m) => m.message).join("\n");
+  assert.match(text, /\[package\] name must be org-example-rust-bad/);
+  assert.match(text, /must be flat|nested/);
+  assert.match(text, /may only contain \.rs/);
+  assert.match(text, /forbidden Rust layout directory tests/);
+  assert.match(text, /declare \[\[test\]\]/);
+  assert.match(text, /must use peer\.workspace = true/);
+  void peer;
+});
+test("rust workspace and stray Cargo.toml homes are validated from root config", async () => {
+  rustPkg("org/example/rust-good");
+  write(
+    path.join(root, "packages/org/orphan/Cargo.toml"),
+    '[package]\nname = "orphan"\nversion = "0.0.0"\n',
+  );
+  workspaceCargo(["org/example/rust-good"]);
+  const messages = await lint("package-manifest", "", path.join(root, "eslint.config.js"));
+  const text = messages.map((m) => m.message).join("\n");
+  assert.match(text, /must sit beside package\.json/);
+  assert.ok(!text.includes("org-example-rust-good") || !text.includes("rust-good"));
+});
+test("crateOwnerPrefix and nested rust packages", async () => {
+  const nested = rustPkg(
+    "dev/improve/sample/window",
+    '[package]\nname = "sample-window"\nversion = "0.1.0"\n',
+  );
+  workspaceCargo(["dev/improve/sample/window"]);
+  const messages = await lint("package-manifest", "", nested.probe, ESLint, {
+    crateOwnerPrefix: "dev/improve",
+  });
+  assert.equal(messages.length, 0, JSON.stringify(messages));
+  nested.crate = "sample-window";
+  const child = rustPkg(
+    "dev/improve/sample/window/child",
+    '[package]\nname = "sample-window-child"\nversion = "0.1.0"\n',
+  );
+  workspaceCargo(["dev/improve/sample/window", "dev/improve/sample/window/child"]);
+  const childMessages = await lint("package-manifest", "", child.probe, ESLint, {
+    crateOwnerPrefix: "dev/improve",
+  });
+  assert.equal(childMessages.length, 0, JSON.stringify(childMessages));
+});
+test("rust cargo privacy mirrors TypeScript boundaries", async () => {
+  rustPkg(
+    "org/example/privacy/app/_context",
+    '[package]\nname = "org-example-privacy-app-_context"\nversion = "0.1.0"\n',
+  );
+  const consumer = rustPkg(
+    "org/example/privacy/consumer",
+    `[package]\nname = "org-example-privacy-consumer"\nversion = "0.1.0"\n\n[dependencies]\norg-example-privacy-app-_context = { workspace = true }\n`,
+  );
+  workspaceCargo([
+    "org/example/privacy/app/_context",
+    "org/example/privacy/consumer",
+  ]);
+  const messages = await lint("package-manifest", "", consumer.probe);
+  assert.match(messages.map((m) => m.message).join("\n"), /protected to @-\/org\.example\.privacy\.app/);
+});
+test("allowRustSrcSubfolders migration list must be removed once flat", async () => {
+  const flat = rustPkg("org/example/rust-flat-migrate");
+  workspaceCargo(["org/example/rust-flat-migrate"]);
+  const messages = await lint("package-manifest", "", flat.probe, ESLint, {
+    allowRustSrcSubfolders: ["org/example/rust-flat-migrate"],
+  });
+  assert.match(messages[0].message, /remove org\/example\/rust-flat-migrate from allowRustSrcSubfolders/);
+});
 test("npm tarball contains all runtime files and no monorepo-only imports", () => {
   const dir = fileURLToPath(new URL("../npm/eslint-plugin-flatcap", import.meta.url));
   const output = JSON.parse(
@@ -607,6 +741,7 @@ test("npm tarball contains all runtime files and no monorepo-only imports", () =
     "src/index.d.ts",
     "src/rules.js",
     "src/workspace.js",
+    "src/rust.js",
     "README.md",
     "LICENSE",
     "NOTICE",

@@ -4,7 +4,7 @@ export const flatcapRecommendedRules = Object.fromEntries(
   Object.keys(rules).map((name) => [`flatcap/${name}`, "error"]),
 );
 const plugin = {
-  meta: { name: "eslint-plugin-flatcap", version: "0.2.0" },
+  meta: { name: "eslint-plugin-flatcap", version: "0.3.0" },
   rules,
   configs: {},
 };
