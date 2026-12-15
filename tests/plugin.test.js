@@ -798,6 +798,79 @@ missing-from-root = { workspace = true }
     /missing-from-root.*missing from root \[workspace\.dependencies\]/,
   );
 });
+function standaloneCargo(excludes, extra = "") {
+  write(
+    path.join(root, "Cargo.toml"),
+    `[workspace]\nmembers = [\n  "packages/org/example/rust-member"\n]\nexclude = [${excludes
+      .map((e) => `"${e}"`)
+      .join(", ")}]\n\n[workspace.dependencies.org-example-rust-member]\npath = "packages/org/example/rust-member"\n${extra}`,
+  );
+}
+const standaloneBody = (crate = "org-example-lints", extra = "") =>
+  `[package]\nname = "${crate}"\nversion = "0.1.0"\n\n[workspace]\n${extra}`;
+test("excluded standalone Cargo workspace is exempt from root members and dependencies", async () => {
+  rustPkg("org/example/rust-member");
+  const lints = rustPkg("org/example/lints-a", standaloneBody("org-example-lints-a"));
+  standaloneCargo(["packages/org/example/lints-a"]);
+  const messages = await lint("package-manifest", "", lints.probe);
+  assert.equal(messages.length, 0, JSON.stringify(messages));
+  const root_ = await lint("package-manifest", "", path.join(root, "eslint.config.js"));
+  const rootText = root_.map((m) => m.message).join("\n");
+  assert.ok(!rootText.includes("lints-a"), rootText);
+  // Other package rules still apply.
+  write(lints.file("src/nested/mod.rs"), "");
+  const bad = await lint("package-manifest", "", lints.probe);
+  assert.match(bad.map((m) => m.message).join("\n"), /src\/ must be flat/);
+});
+test("standalone workspace workspace=true resolves against its own workspace.dependencies", async () => {
+  rustPkg("org/example/rust-member");
+  const lints = rustPkg(
+    "org/example/lints-b",
+    `[package]\nname = "org-example-lints-b"\nversion = "0.1.0"\n\n[dependencies]\nserde = { workspace = true }\n\n[workspace]\n\n[workspace.dependencies]\nserde = "1"\n`,
+  );
+  standaloneCargo(["packages/org/example/lints-b"]);
+  const ok = await lint("package-manifest", "", lints.probe);
+  assert.equal(ok.length, 0, JSON.stringify(ok));
+  write(
+    lints.file("Cargo.toml"),
+    `[package]\nname = "org-example-lints-b"\nversion = "0.1.0"\n\n[dependencies]\nserde = { workspace = true }\n\n[workspace]\n`,
+  );
+  const missing = await lint("package-manifest", "", lints.probe);
+  assert.match(missing.map((m) => m.message).join("\n"), /serde.*own \[workspace\.dependencies\]/);
+});
+test("excluded package without [workspace] fails with a fix hint", async () => {
+  rustPkg("org/example/rust-member");
+  const lints = rustPkg("org/example/lints-c");
+  standaloneCargo(["packages/org/example/lints-c"]);
+  const messages = await lint("package-manifest", "", path.join(root, "eslint.config.js"));
+  const text = messages.map((m) => m.message).join("\n");
+  void lints;
+  assert.match(text, /\[workspace\]\.exclude lists packages\/org\/example\/lints-c but .* has no \[workspace\]/);
+  assert.match(text, /add a \[workspace\] table/);
+});
+test("package with [workspace] that is not excluded fails with a fix hint", async () => {
+  rustPkg("org/example/rust-member");
+  const lints = rustPkg("org/example/lints-d", standaloneBody("org-example-lints-d"));
+  standaloneCargo([]);
+  const messages = await lint("package-manifest", "", path.join(root, "eslint.config.js"));
+  const text = messages.map((m) => m.message).join("\n");
+  void lints;
+  assert.match(text, /packages\/org\/example\/lints-d\/Cargo\.toml defines \[workspace\]; add "packages\/org\/example\/lints-d" to root \[workspace\]\.exclude/);
+  assert.ok(!text.includes("[workspace].members must include packages/org/example/lints-d"), text);
+});
+test("stray Cargo.toml walk is unaffected by standalone workspaces", async () => {
+  rustPkg("org/example/rust-member");
+  rustPkg("org/example/lints-e", standaloneBody("org-example-lints-e"));
+  write(
+    path.join(root, "packages/org/orphan/Cargo.toml"),
+    '[package]\nname = "orphan"\nversion = "0.0.0"\n',
+  );
+  standaloneCargo(["packages/org/example/lints-e", "packages/org/orphan"]);
+  const messages = await lint("package-manifest", "", path.join(root, "eslint.config.js"));
+  const text = messages.map((m) => m.message).join("\n");
+  assert.match(text, /packages\/org\/orphan\/Cargo\.toml: Cargo\.toml with \[package\] must sit beside package\.json/);
+  assert.ok(!text.includes("lints-e/Cargo.toml: Cargo.toml with"), text);
+});
 test("allowRustSrcSubfolders migration list must be removed once flat", async () => {
   const flat = rustPkg("org/example/rust-flat-migrate");
   workspaceCargo(["org/example/rust-flat-migrate"]);

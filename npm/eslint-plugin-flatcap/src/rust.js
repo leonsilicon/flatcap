@@ -127,6 +127,38 @@ function isRustFlatcapPackage(dir) {
   );
 }
 
+function normalizeManifestPath(value) {
+  return String(value)
+    .replace(/\\/g, "/")
+    .replace(/^(\.\/)+/, "")
+    .replace(/\/+$/, "");
+}
+
+function workspacePathList(value) {
+  if (Array.isArray(value)) return value.filter((entry) => typeof entry === "string");
+  return typeof value === "string" ? [value] : [];
+}
+
+function rootWorkspaceExcludes(env) {
+  const rootCargo = readCargo(path.join(env.root, "Cargo.toml"));
+  return new Set(workspacePathList(rootCargo?.workspace?.exclude).map(normalizeManifestPath));
+}
+
+// A standalone workspace owns its own `[workspace]` table and is listed in the root `[workspace].exclude`.
+function packageStandaloneState(env, dir, cargo) {
+  const member = relativeFromRoot(env, dir);
+  return {
+    member,
+    hasWorkspace: isObject(cargo?.workspace),
+    excluded: rootWorkspaceExcludes(env).has(member),
+  };
+}
+
+export function isStandaloneWorkspacePackage(env, dir, cargo = readCargo(path.join(dir, "Cargo.toml"))) {
+  const state = packageStandaloneState(env, dir, cargo);
+  return state.hasWorkspace && state.excluded;
+}
+
 function workspaceEntryForMember(rootCatalog, memberPath) {
   return rootCatalog.workspaceCrates.find((entry) => entry.path === memberPath) ?? null;
 }
@@ -268,6 +300,7 @@ export function rustPackageProblems(env, info, crateToInfo, rootCatalog) {
         problems.push(`${cargoRel}: declared Rust path does not exist: ${rel}`);
   }
 
+  const standalone = isStandaloneWorkspacePackage(env, info.dir, cargo);
   for (const table of cargoDependencyTables(cargo)) {
     for (const [depName, spec] of dependencyEntries(table)) {
       if (typeof spec === "string") continue;
@@ -279,6 +312,14 @@ export function rustPackageProblems(env, info, crateToInfo, rootCatalog) {
         continue;
       }
       if (spec.workspace !== true) continue;
+      if (standalone) {
+        const ownDeps = isObject(cargo.workspace?.dependencies) ? cargo.workspace.dependencies : {};
+        if (!Object.hasOwn(ownDeps, depName))
+          problems.push(
+            `${cargoRel}: workspace dependency ${depName} is missing from this standalone workspace's own [workspace.dependencies]`,
+          );
+        continue;
+      }
       if (!rootCatalog.keys.has(depName)) {
         problems.push(
           `${cargoRel}: workspace dependency ${depName} is missing from root [workspace.dependencies]`,
@@ -344,8 +385,25 @@ export function rustWorkspaceProblems(env, rustPackages, rootCatalog) {
         : []
     ).map((m) => m.replace(/\\/g, "/")),
   );
+  const excludes = rootWorkspaceExcludes(env);
   for (const info of rustPackages) {
     const member = relativeFromRoot(env, info.dir);
+    const ownCargo = readCargo(path.join(info.dir, "Cargo.toml"));
+    const hasWorkspace = isObject(ownCargo?.workspace);
+    const excluded = excludes.has(member);
+    if (hasWorkspace && excluded) continue;
+    if (hasWorkspace) {
+      problems.push(
+        `Cargo.toml: ${member}/Cargo.toml defines [workspace]; add "${member}" to root [workspace].exclude to keep it a standalone workspace, or remove its [workspace] table and list it in [workspace].members`,
+      );
+      continue;
+    }
+    if (excluded) {
+      problems.push(
+        `Cargo.toml: [workspace].exclude lists ${member} but ${member}/Cargo.toml has no [workspace]; add a [workspace] table to make it a standalone workspace, or remove it from exclude and list it in [workspace].members`,
+      );
+      continue;
+    }
     if (!members.has(member))
       problems.push(`Cargo.toml: [workspace].members must include ${member}`);
     const depEntry = workspaceEntryForMember(rootCatalog, member);
