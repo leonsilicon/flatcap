@@ -1,7 +1,11 @@
 name: Release
 
-# Publishes eslint-plugin-flatcap to npm through trusted publishing (OIDC, no token) when main is pushed to
-# production: bump npm/eslint-plugin-flatcap/package.json on main, then `git push origin main:production`.
+# Publishes to npm through trusted publishing (OIDC, no token) when main is pushed to production:
+#   - eslint-plugin-flatcap: bump npm/eslint-plugin-flatcap/package.json on main.
+#   - flatcap-check and its platform packages (flatcap-check-darwin-arm64, flatcap-check-linux-x64-gnu): bump
+#     the version in all three npm/flatcap-check*/package.json (and the launcher's optionalDependencies) on main.
+# Then `git push origin main:production`. A version that is already on npm is skipped. Each package needs a
+# trusted publisher for this workflow file (see scripts/bootstrap-flatcap-check-packages.mjs).
 on:
   push:
     branches:
@@ -56,3 +60,121 @@ jobs:
           npm publish --workspace eslint-plugin-flatcap
           git tag "eslint-plugin-flatcap@$VERSION"
           git push origin "eslint-plugin-flatcap@$VERSION"
+
+  plan:
+    name: Plan flatcap-check release
+    runs-on: ubuntu-24.04
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./npm/flatcap-check/package.json').version")"
+          for dir in npm/flatcap-check-darwin-arm64 npm/flatcap-check-linux-x64-gnu; do
+            test "$(node -p "require('./$dir/package.json').version")" = "$VERSION" || { echo "::error::$dir is not at $VERSION"; exit 1; }
+          done
+          node -e 'const p = require("./npm/flatcap-check/package.json"); for (const [name, range] of Object.entries(p.optionalDependencies)) if (range !== p.version) { console.error(`::error::${name} must be ${p.version}`); process.exit(1); }'
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if npm view "flatcap-check@$VERSION" version >/dev/null 2>&1; then
+            echo "flatcap-check@$VERSION is already on npm; nothing to build or publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-check:
+    name: Build flatcap-check (${{ matrix.package }})
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - package: darwin-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+          - package: linux-x64-gnu
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+          rustc --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: flatcap-check-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --locked --release -p flatcap-check
+      - run: cargo build --locked --release -p flatcap-check --target ${{ matrix.target }}
+      - name: Smoke test
+        run: target/${{ matrix.target }}/release/flatcap-check --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatcap-check-${{ matrix.package }}
+          path: target/${{ matrix.target }}/release/flatcap-check
+          if-no-files-found: error
+
+  publish-check:
+    name: Publish flatcap-check
+    needs: [plan, build-check]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+
+      - name: Require commit on main
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Release commit $GITHUB_SHA is not contained in origin/main."
+            exit 1
+          fi
+
+      - name: Require npm with trusted publishing (>= 11.5.1)
+        run: |
+          npm --version
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flatcap-check-*
+          path: binaries
+
+      - name: Place binaries in the platform packages
+        run: |
+          set -euo pipefail
+          for platform in darwin-arm64 linux-x64-gnu; do
+            install -m 755 "binaries/flatcap-check-$platform/flatcap-check" "npm/flatcap-check-$platform/bin/flatcap-check"
+          done
+
+      - name: Publish the platform packages, then the launcher
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.plan.outputs.version }}"
+          for package in flatcap-check-darwin-arm64 flatcap-check-linux-x64-gnu flatcap-check; do
+            if npm view "$package@$VERSION" version >/dev/null 2>&1; then
+              echo "$package@$VERSION is already on npm."
+              continue
+            fi
+            (cd "npm/$package" && npm publish)
+          done
+          git tag "flatcap-check@$VERSION"
+          git push origin "flatcap-check@$VERSION"

@@ -2,3 +2,5 @@ node_modules/
 *.tgz
 coverage/
 .claude/settings.local.json
+target/
+npm/flatcap-check-*/bin/flatcap-check

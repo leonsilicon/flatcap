@@ -1,0 +1,34 @@
+[package]
+name = "flatcap-check"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+description = "Flatcap monorepo architecture checks in one parallel pass"
+license = "MIT"
+repository = "https://github.com/leonsilicon/flatcap"
+
+[lib]
+name = "flatcap_check"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flatcap-check"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+dashmap = "6"
+ignore = "0.4"
+oxc_allocator = "0.139"
+oxc_ast = "0.139"
+oxc_ast_visit = "0.139"
+oxc_parser = "0.139"
+oxc_span = "0.139"
+rayon = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3"

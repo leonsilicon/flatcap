@@ -70,9 +70,43 @@ function engine(rule, Engine = ESLint, settings = {}) {
     ],
   });
 }
+/**
+ * Differential mode: with FLATCAP_CHECK_BINARY set, every lint() also runs the Rust checker over the
+ * same code at the same path with the same settings and requires identical findings for the rules
+ * under test (npm run test:differential).
+ */
+const checkBinary = process.env.FLATCAP_CHECK_BINARY;
+function rustMessages(rules, code, file, settings) {
+  const existed = fs.existsSync(file);
+  const previous = existed ? fs.readFileSync(file) : null;
+  write(file, code);
+  try {
+    const run = spawnSync(
+      checkBinary,
+      ["--cwd", root, "--settings", JSON.stringify(settings), "--format", "json", file],
+      { encoding: "utf8", maxBuffer: 1 << 26 },
+    );
+    assert.ok(run.status === 0 || run.status === 1, run.stderr);
+    return JSON.parse(run.stdout).filter((m) => rules.includes(m.ruleId));
+  } finally {
+    if (existed) fs.writeFileSync(file, previous);
+    else fs.rmSync(file);
+  }
+}
+const shape = (m) => JSON.stringify([m.line, m.column, m.endLine, m.endColumn, m.ruleId, m.messageId, m.message]);
+const sorted = (messages) => messages.map(shape).sort();
 async function lint(rule, code, file = app.file(), Engine = ESLint, settings = {}) {
   const results = await engine(rule, Engine, settings).lintText(code, { filePath: file });
   assert.equal(results[0].fatalErrorCount, 0, JSON.stringify(results[0].messages));
+  if (checkBinary) {
+    const rules = typeof rule === "string" ? [`flatcap/${rule}`] : Object.keys(rule);
+    const rust = rustMessages(rules, code, file, settings);
+    assert.deepEqual(
+      sorted(rust),
+      sorted(results[0].messages),
+      `Rust checker differs from the plugin for ${rules} in ${file}`,
+    );
+  }
   return results[0].messages;
 }
 async function expect(rule, code, ids, file, Engine, settings) {

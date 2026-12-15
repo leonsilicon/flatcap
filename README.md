@@ -69,3 +69,22 @@ Bump the version in `npm/eslint-plugin-flatcap/package.json` in a commit on `mai
 `production` (`npm run release:plugin`). The Release workflow checks and tests the plugin and publishes it to npm with
 trusted publishing (no npm token), then tags the commit `eslint-plugin-flatcap@<version>`. A version already on npm is
 skipped.
+
+## flatcap-check (native checker)
+
+`crates/flatcap-check` is a Rust port of the plugin's rules; `npm/flatcap-check` is its npm launcher, with the binaries
+in `npm/flatcap-check-darwin-arm64` and `npm/flatcap-check-linux-x64-gnu`. It checks a whole workspace in one parallel
+pass instead of once per linted file. See `npm/flatcap-check/README.md`. Editors lose inline Flatcap diagnostics when a
+repository uses it instead of the plugin; a language server is planned.
+
+- **Keeping it identical:** the plugin's test suite doubles as a differential test:
+  `cargo build --release && FLATCAP_CHECK_BINARY=$PWD/target/release/flatcap-check node --test tests/plugin.test.js`
+  (also run in CI). `node tests/differential/run.mjs --root <workspace> [--settings file.json] [--ignore glob]…` compares
+  the plugin under Oxlint with the binary over a whole checkout.
+- **Releasing:** bump the version in all three `npm/flatcap-check*/package.json` files (and the launcher's
+  `optionalDependencies`) in a commit on `main`, then `git push origin main:production`. The Release workflow builds
+  the binaries on macOS arm64 and Linux x64, publishes the platform packages and then the launcher with trusted
+  publishing, and tags `flatcap-check@<version>`.
+- **First release only:** npm can only trust a workflow for a package that exists, so run
+  `node scripts/bootstrap-flatcap-check-packages.mjs` once (logged in to npm) to publish 0.0.0 placeholders and register
+  the Release workflow as each package's trusted publisher.

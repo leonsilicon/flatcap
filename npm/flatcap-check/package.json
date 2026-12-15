@@ -1,0 +1,30 @@
+{
+  "name": "flatcap-check",
+  "version": "0.1.0",
+  "description": "Flatcap's workspace rules as one fast native pass: the same findings as eslint-plugin-flatcap, checked in parallel by a Rust binary",
+  "keywords": ["architecture", "flatcap", "monorepo", "lint", "oxc"],
+  "homepage": "https://github.com/leonsilicon/flatcap#readme",
+  "bugs": "https://github.com/leonsilicon/flatcap/issues",
+  "license": "MIT",
+  "author": "Leon Si",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leonsilicon/flatcap.git",
+    "directory": "npm/flatcap-check"
+  },
+  "files": ["bin", "README.md", "LICENSE"],
+  "type": "module",
+  "bin": {
+    "flatcap-check": "./bin/flatcap-check.js"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "optionalDependencies": {
+    "flatcap-check-darwin-arm64": "0.1.0",
+    "flatcap-check-linux-x64-gnu": "0.1.0"
+  }
+}
