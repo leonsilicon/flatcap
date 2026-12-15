@@ -17,6 +17,12 @@ import {
   specifierVisitors,
 } from "./workspace.js";
 import {
+  componentProblem,
+  componentRoots,
+  repositoryFiles,
+  unpackagedFiles,
+} from "./layout.js";
+import {
   buildCrateIndex,
   buildRootWorkspaceCatalog,
   hasPackageCargo,
@@ -327,6 +333,46 @@ export const rules = {
               detail: problems.join("; "),
             });
         }
+      },
+    }),
+  ),
+  "no-unpackaged-files": rule(
+    "Require every tracked path under packagesDir to belong to a package.",
+    {
+      unpackagedFile:
+        "{{file}} does not belong to a package: an ancestor directory up to packagesDir needs a package.json.",
+    },
+    (context) => ({
+      Program(node) {
+        const env = environment(context);
+        // A repository-level check: it runs when a root-level source/config file is linted.
+        if (path.dirname(env.filename) !== env.root) return;
+        for (const file of unpackagedFiles(env)) report(context, node, "unpackagedFile", { file });
+      },
+    }),
+  ),
+  "component-packages": rule(
+    "Keep components/ and _components/ folders as groups of subpackages.",
+    {
+      componentGroupPackage:
+        "{{file}}: a components/ or _components/ folder groups packages and cannot be a package itself; declare component packages in subdirectories.",
+      componentSource: "{{file}}: move the component source into a workspace subpackage.",
+    },
+    (context) => ({
+      Program(node) {
+        const env = environment(context);
+        if (inside(env.root, env.filename)) {
+          const file = path.relative(env.root, env.filename).split(path.sep).join("/");
+          if (componentProblem(env, file) === "source")
+            report(context, node, "componentSource", { file });
+        }
+        // Group manifests are not source files, so a root-level lint walks them.
+        if (path.dirname(env.filename) !== env.root) return;
+        for (const file of repositoryFiles(env, componentRoots(env)).filter(
+          (file) => path.posix.basename(file) === "package.json",
+        ))
+          if (componentProblem(env, file) === "group")
+            report(context, node, "componentGroupPackage", { file });
       },
     }),
   ),

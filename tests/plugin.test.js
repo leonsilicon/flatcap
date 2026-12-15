@@ -879,6 +879,165 @@ test("allowRustSrcSubfolders migration list must be removed once flat", async ()
   });
   assert.match(messages[0].message, /remove org\/example\/rust-flat-migrate from allowRustSrcSubfolders/);
 });
+function layoutRoot(name, files, settings = {}) {
+  const dir = path.join(root, name);
+  json(path.join(dir, "package.json"), { private: true, type: "module", workspaces: ["packages/*"] });
+  const config = write(path.join(dir, "eslint.config.js"), "export default [];\n");
+  for (const [file, text] of Object.entries(files)) write(path.join(dir, file), text);
+  const options = { rootDir: dir, ...settings };
+  return {
+    dir,
+    config,
+    file: (relative) => path.join(dir, relative),
+    messages: (rule, file = config, code = "") => lint(rule, code, file, ESLint, options),
+  };
+}
+const texts = (messages) => messages.map((m) => m.message);
+
+test("no-unpackaged-files reports tracked paths with no package.json ancestor", async () => {
+  const repo = layoutRoot("layout-unpackaged", {
+    "packages/org/app/package.json": "{}",
+    "packages/org/app/README.md": "ok",
+    "packages/org/app/@assets/logo.png": "ok",
+    "packages/org/app/nested/deep/file.txt": "ok",
+    "packages/README.md": "stray",
+    "packages/org/loose.rs": "stray",
+    "packages/org/folder/notes.md": "stray",
+    "apps/web/index.html": "outside packagesDir",
+  });
+  const messages = await repo.messages("no-unpackaged-files");
+  assert.deepEqual(
+    messages.map((m) => m.messageId),
+    ["unpackagedFile", "unpackagedFile", "unpackagedFile"],
+  );
+  const text = texts(messages).join("\n");
+  for (const file of ["packages/README.md", "packages/org/loose.rs", "packages/org/folder/notes.md"])
+    assert.ok(text.includes(file), text);
+  assert.ok(!text.includes("org/app/"), text);
+  assert.ok(!text.includes("apps/web"), text);
+});
+test("no-unpackaged-files honours allowUnpackagedPaths and only runs from the root lint", async () => {
+  const files = {
+    "packages/org/app/package.json": "{}",
+    "packages/legacy/old/file.rs": "migrating",
+    "packages/org/stray.md": "stray",
+  };
+  const repo = layoutRoot("layout-unpackaged-allow", files, {
+    allowUnpackagedPaths: ["packages/legacy"],
+  });
+  const text = texts(await repo.messages("no-unpackaged-files")).join("\n");
+  assert.match(text, /packages\/org\/stray\.md/);
+  assert.ok(!text.includes("legacy"), text);
+  // A source file inside a package does not run the repository walk.
+  await expect("no-unpackaged-files", "", [], repo.file("packages/org/app/impl.ts"), ESLint, {
+    rootDir: repo.dir,
+  });
+});
+test("no-unpackaged-files lists tracked files only inside a Git repository", async () => {
+  const repo = layoutRoot("layout-unpackaged-git", {
+    "packages/org/app/package.json": "{}",
+    "packages/org/tracked.md": "tracked",
+    "packages/org/untracked.md": "untracked",
+  });
+  execFileSync("git", ["init", "-q"], { cwd: repo.dir });
+  execFileSync("git", ["add", "packages/org/app/package.json", "packages/org/tracked.md"], {
+    cwd: repo.dir,
+  });
+  const text = texts(await repo.messages("no-unpackaged-files")).join("\n");
+  assert.match(text, /packages\/org\/tracked\.md/);
+  assert.ok(!text.includes("untracked.md"), text);
+});
+test("no-unpackaged-files passes a fully packaged tree and ignores node_modules", async () => {
+  const repo = layoutRoot("layout-unpackaged-clean", {
+    "packages/org/app/package.json": "{}",
+    "packages/org/app/+.ts": "",
+    "packages/node_modules/dep/index.js": "ignored",
+  });
+  assert.deepEqual(await repo.messages("no-unpackaged-files"), []);
+});
+
+test("component-packages requires TypeScript in component folders to live in subpackages", async () => {
+  const repo = layoutRoot("layout-components", {
+    "packages/org/ui/components/button/package.json": "{}",
+    "packages/org/ui/components/button/+.ts": "",
+    "packages/org/ui/components/button/styles/theme.ts": "",
+    "packages/org/ui/components/loose.tsx": "",
+    "packages/org/ui/components/group/loose.ts": "",
+    "packages/org/routes/_components/+.ts": "",
+    "packages/org/ui/components/@assets/x.ts": "",
+    "packages/org/__tests__/fixtures/components/helper.ts": "",
+    "packages/org/ui/components/readme.md": "",
+    "packages/org/ui/package.json": "{}",
+  });
+  for (const [file, expected] of [
+    ["packages/org/ui/components/button/+.ts", []],
+    ["packages/org/ui/components/button/styles/theme.ts", []],
+    ["packages/org/ui/components/loose.tsx", ["componentSource"]],
+    ["packages/org/ui/components/group/loose.ts", ["componentSource"]],
+    ["packages/org/routes/_components/+.ts", ["componentSource"]],
+    ["packages/org/ui/components/@assets/x.ts", []],
+    ["packages/org/__tests__/fixtures/components/helper.ts", []],
+  ])
+    assert.deepEqual(
+      (await repo.messages("component-packages", repo.file(file))).map((m) => m.messageId),
+      expected,
+      file,
+    );
+});
+test("component-packages rejects a package.json on a component folder itself", async () => {
+  const repo = layoutRoot("layout-components-group", {
+    "packages/org/ui/components/package.json": "{}",
+    "packages/org/ui/components/button/package.json": "{}",
+    "packages/org/other/_components/package.json": "{}",
+    "packages/org/ui/__tests__/fixtures/components/package.json": "{}",
+  });
+  const messages = await repo.messages("component-packages");
+  assert.deepEqual(
+    messages.map((m) => m.messageId),
+    ["componentGroupPackage", "componentGroupPackage"],
+  );
+  const text = texts(messages).join("\n");
+  assert.match(text, /packages\/org\/ui\/components\/package\.json/);
+  assert.match(text, /packages\/org\/other\/_components\/package\.json/);
+  assert.ok(!text.includes("button"), text);
+});
+test("component-packages roots and folder names are settings", async () => {
+  const files = {
+    "apps/web/components/button.tsx": "",
+    "apps/web/components/package.json": "{}",
+    "www/site/_components/hero.ts": "",
+    "packages/org/ui/components/loose.ts": "",
+    "packages/org/ui/parts/loose.ts": "",
+  };
+  const defaults = layoutRoot("layout-components-default", files);
+  assert.deepEqual(await defaults.messages("component-packages", defaults.file("apps/web/components/button.tsx")), []);
+  assert.deepEqual(await defaults.messages("component-packages"), []);
+  assert.deepEqual(
+    (await defaults.messages("component-packages", defaults.file("packages/org/ui/components/loose.ts"))).map(
+      (m) => m.messageId,
+    ),
+    ["componentSource"],
+  );
+  const widened = layoutRoot("layout-components-widened", files, {
+    componentRoots: ["apps", "packages", "www"],
+    componentFolders: ["components", "_components", "parts"],
+  });
+  for (const file of [
+    "apps/web/components/button.tsx",
+    "www/site/_components/hero.ts",
+    "packages/org/ui/parts/loose.ts",
+  ])
+    assert.deepEqual(
+      (await widened.messages("component-packages", widened.file(file))).map((m) => m.messageId),
+      ["componentSource"],
+      file,
+    );
+  assert.deepEqual(
+    (await widened.messages("component-packages")).map((m) => m.messageId),
+    ["componentGroupPackage"],
+  );
+});
+
 test("npm tarball contains all runtime files and no monorepo-only imports", () => {
   const dir = fileURLToPath(new URL("../npm/eslint-plugin-flatcap", import.meta.url));
   const output = JSON.parse(
@@ -891,6 +1050,7 @@ test("npm tarball contains all runtime files and no monorepo-only imports", () =
     "src/rules.js",
     "src/workspace.js",
     "src/rust.js",
+    "src/layout.js",
     "README.md",
     "LICENSE",
     "NOTICE",

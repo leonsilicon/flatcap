@@ -46,6 +46,8 @@ Run `vp check` as usual. All rules execute in Oxlint's JavaScript plugin host. Y
     "flatcap/package-name": "error",
     "flatcap/package-name-matches-path": "error",
     "flatcap/package-manifest": "error",
+    "flatcap/no-unpackaged-files": "error",
+    "flatcap/component-packages": "error",
     "flatcap/no-relative-imports": "error",
     "flatcap/no-encapsulation-violating-imports": "error",
     "flatcap/no-workspace-import-bypass": "error",
@@ -86,11 +88,21 @@ settings: {
     allowSourceDirectory: false, // opt in to framework src/ layouts
     crateOwnerPrefix: "org/example", // omit from Cargo [package] names; default: none
     allowRustSrcSubfolders: ["legacy/crate"], // migration allowlist; remove entries once src/ is flat
+    componentRoots: ["apps", "packages", "www"], // relative to rootDir; default: [packagesDir]
+    componentFolders: ["components", "_components"], // default
+    allowUnpackagedPaths: ["packages/legacy"], // relative to rootDir; migration allowlist
   },
 }
 ```
 
 The `allowSourceDirectory` option preserves Haniverse's `src/` exception for flat TypeScript in packages **without** a `Cargo.toml`. Packages that ship Rust use a flat `src/` tree for `.rs` sources only; the same directory name must not hold TypeScript unless `allowSourceDirectory` is enabled on a package with no `Cargo.toml`. Package APIs and encapsulation remain checked. Framework adapters outside `packages/` are exempt from layout rules, but imports of Flatcap packages still respect encapsulation, declared dependencies, and public exports.
+
+## Repository layout rules
+
+Two repository-level rules complement the per-file checks. Both walk **tracked** files (`git ls-files --cached` when `rootDir` is a Git repository root; otherwise a filesystem walk that skips `node_modules`, `dist`, `build`, `coverage`, and dot entries), so lint a root-level source/config file (such as `eslint.config.js` or `vite.config.ts`) to run the walk.
+
+- **`no-unpackaged-files`:** every tracked file under `packagesDir` belongs to a package: some ancestor directory below `packagesDir` has a `package.json`. A file directly in `packagesDir`, or in a folder with no manifest above it, is reported (`flat-package-files` covers the same mistake for source files in editor lint). List prefixes in `allowUnpackagedPaths` (relative to `rootDir`) while migrating.
+- **`component-packages`:** a `components/` or `_components/` folder under a component root (`componentRoots`, default `packagesDir`; set `["apps", "packages", "www"]` for apps and websites) groups subpackages. It may not have its own `package.json`, and each `.ts`/`.tsx` file in it must belong to a package that is a descendant of the folder (a file directly in `components/`, or in a subfolder with no `package.json` between the file and the folder, is reported). `@*` asset folders and `__tests__/` are skipped. The per-file half runs on every linted `.ts`/`.tsx` file; the manifest half runs from the root-level lint. Use `componentFolders` to rename the grouping folders.
 
 ## Rust packages
 

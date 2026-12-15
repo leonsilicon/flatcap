@@ -13,6 +13,12 @@ export interface FlatcapSettings {
   crateOwnerPrefix?: string;
   /** Package paths (relative to packagesDir) temporarily allowed nested Rust src/ trees. */
   allowRustSrcSubfolders?: string[];
+  /** Directories (relative to rootDir) whose components/ folders must hold subpackages; default: [packagesDir]. */
+  componentRoots?: string[];
+  /** Folder names that group component subpackages; default: ["components", "_components"]. */
+  componentFolders?: string[];
+  /** Path prefixes (relative to rootDir) under packagesDir exempt from no-unpackaged-files. */
+  allowUnpackagedPaths?: string[];
 }
 export interface FlatcapRule {
   meta: {
