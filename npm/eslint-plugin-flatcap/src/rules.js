@@ -14,6 +14,7 @@ import {
   exportEntry,
   localTarget,
   fileExists,
+  realpath,
   specifierVisitors,
 } from "./workspace.js";
 import {
@@ -22,14 +23,8 @@ import {
   repositoryFiles,
   unpackagedFiles,
 } from "./layout.js";
-import {
-  buildCrateIndex,
-  buildRootWorkspaceCatalog,
-  hasPackageCargo,
-  rustManifestProblems,
-  rustWorkspaceProblems,
-  walkStrayPackageCargo,
-} from "./rust.js";
+import { scan as workspaceScan } from "./scan.js";
+import { hasPackageCargo, rustManifestProblems } from "./rust.js";
 
 function rule(description, messages, create) {
   return { meta: { type: "problem", docs: { description }, schema: [], messages }, create };
@@ -218,7 +213,7 @@ function crossesPackage(env, file) {
     ...[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"].map((ext) => file + ext),
   ]) {
     try {
-      if (!inside(fs.realpathSync(env.owner.dir), fs.realpathSync(candidate))) return true;
+      if (!inside(realpath(env.owner.dir), realpath(candidate))) return true;
       break;
     } catch {
       /* Extensionless or unresolved import: still check lexical package boundaries. */
@@ -295,28 +290,19 @@ export const rules = {
       Program(node) {
         const env = environment(context);
         // Linting a root config also checks packages with NO code (which a source-only rule misses).
-        const packages =
-          path.dirname(env.filename) === env.root
-            ? env.allPackages()
-            : active(env)
-              ? [env.owner]
-              : [];
+        const fullWalk = path.dirname(env.filename) === env.root;
+        // Everything else reports only on the owning package, so an unmanaged file needs no workspace.
+        if (!fullWalk && !active(env)) return;
+        // The root config reads the whole workspace. A package reads it only for Rust checks, which
+        // compare it with the other crates; a package without Cargo.toml has none.
+        const scan = fullWalk || hasPackageCargo(env.owner.dir) ? workspaceScan(env) : null;
+        const packages = fullWalk ? scan.packages : [env.owner];
         const names = new Map();
         for (const info of packages) {
           if (names.has(info.name)) names.get(info.name).push(info.dir);
           else names.set(info.name, [info.dir]);
         }
-        const fullWalk = path.dirname(env.filename) === env.root;
-        const crateCatalog = buildCrateIndex(env, fullWalk ? packages : env.allPackages());
-        const rustPackages = (fullWalk ? packages : env.allPackages()).filter((info) =>
-          hasPackageCargo(info.dir),
-        );
-        const rootCatalog = buildRootWorkspaceCatalog(env);
-        const workspaceProblems = fullWalk
-          ? rustWorkspaceProblems(env, rustPackages, rootCatalog)
-          : [];
-        const strayProblems = fullWalk ? walkStrayPackageCargo(env) : [];
-        const sharedProblems = [...workspaceProblems, ...strayProblems];
+        const sharedProblems = fullWalk ? [...scan.workspaceProblems, ...scan.strayProblems] : [];
         if (sharedProblems.length)
           report(context, node, "invalidManifest", {
             manifest: "Cargo.toml",
@@ -324,7 +310,8 @@ export const rules = {
           });
         for (const info of packages) {
           const problems = manifestProblems(env, info);
-          problems.push(...rustManifestProblems(env, info, crateCatalog, rootCatalog));
+          if (scan)
+            problems.push(...rustManifestProblems(env, info, scan.crateCatalog, scan.rootCatalog));
           if (info.name && names.get(info.name).length > 1)
             problems.push(`duplicate workspace name ${info.name}`);
           if (problems.length)

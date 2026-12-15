@@ -25,30 +25,88 @@ export function readManifest(dir) {
   }
 }
 
-function findRoot(cwd, filename) {
+// A lint turn: the files one SourceCode object has linted within one event-loop turn. Oxlint passes
+// the same SourceCode for every file of a run and hands its files to this host a dozen per turn, so
+// facts that only the file system can change (where the workspace root is, what a directory resolves
+// to, the workspace scan) are read once per turn. ESLint builds a SourceCode per file, so its turn is
+// one file. A language server or an editor integration is asked for each lint from I/O, which begins a
+// new turn, so an edit made before a request is seen by it.
+let turn = null;
+export function lintTurn(sourceCode) {
+  if (turn?.sourceCode !== sourceCode) {
+    const mine = {
+      sourceCode,
+      roots: new Map(),
+      realDirs: new Map(),
+      trustedScans: new Set(),
+      pass: null,
+    };
+    turn = mine;
+    setImmediate(() => {
+      if (turn === mine) turn = null;
+    });
+  }
+  return turn;
+}
+
+// Like fs.realpathSync, which stats every path component above the file each time. A directory's
+// resolution is kept for the turn, and the file is only stat'ed, as it can still be a symlink.
+export function realpath(file) {
+  const dir = path.dirname(file);
+  let real = turn?.realDirs.get(dir);
+  if (real === undefined) {
+    real = fs.realpathSync(dir);
+    turn?.realDirs.set(dir, real);
+  }
+  if (fs.lstatSync(file).isSymbolicLink()) return fs.realpathSync(file);
+  return path.join(real, path.basename(file));
+}
+
+function findRoot(cwd, filename, roots) {
   // Starting at the file also supports editor integrations and ESLint v10's per-file config lookup.
-  let dir = path.dirname(filename);
+  const start = path.dirname(filename);
+  const key = `${cwd}\0${start}`;
+  if (roots.has(key)) return roots.get(key);
+  let dir = start;
   let fallback;
   while (true) {
     const manifest = readManifest(dir);
-    if (manifest?.workspaces) return dir;
+    if (manifest?.workspaces) break;
     if (fs.existsSync(path.join(dir, "packages"))) fallback ??= dir;
     const parent = path.dirname(dir);
-    if (parent === dir) return fallback ?? cwd;
+    if (parent === dir) {
+      dir = fallback ?? cwd;
+      break;
+    }
     dir = parent;
   }
+  roots.set(key, dir);
+  return dir;
 }
 
-// Metadata lives only for this rule invocation. Oxlint reuses SourceCode/context proxies across
-// files, and editors can lint unchanged source again after editing its package.json or README.
-// Neither proxy identity nor source text is a safe key for a persistent filesystem cache.
+// Package metadata lives only for this lint pass, because editors can lint unchanged source again
+// after editing its package.json or README, and neither the SourceCode nor its text says so. Every rule
+// visits a file within one synchronous pass, so they share one environment for it.
 const defaultSettings = Object.freeze({});
 export function environment(context) {
   const sourceCode = context.sourceCode ?? context.getSourceCode();
-  const settings = context.settings?.flatcap ?? defaultSettings;
   const cwd = context.cwd ?? context.getCwd();
   const filename = path.resolve(cwd, context.filename ?? context.getFilename());
-  const root = settings.rootDir ? path.resolve(cwd, settings.rootDir) : findRoot(cwd, filename);
+  const current = lintTurn(sourceCode);
+  if (current.pass?.filename === filename) return current.pass.env;
+  const env = inspect(context, sourceCode, cwd, filename, current);
+  current.pass = { filename, env };
+  queueMicrotask(() => {
+    if (current.pass?.env === env) current.pass = null;
+  });
+  return env;
+}
+
+function inspect(context, sourceCode, cwd, filename, current) {
+  const settings = context.settings?.flatcap ?? defaultSettings;
+  const root = settings.rootDir
+    ? path.resolve(cwd, settings.rootDir)
+    : findRoot(cwd, filename, current.roots);
   const packages = path.resolve(root, settings.packagesDir ?? "packages");
   const scope = (settings.scope ?? "@-").replace(/\/$/, "");
   const manifests = new Map();
@@ -108,30 +166,8 @@ export function environment(context) {
     }
     return candidates.map(info).find((p) => p.name === name) ?? null;
   }
-  function allPackages() {
-    const result = [];
-    function visit(dir) {
-      if (fs.existsSync(path.join(dir, "package.json"))) result.push(info(dir));
-      let entries;
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        // Do not traverse symlinks, generated output, fixtures, or package asset trees.
-        if (
-          entry.isDirectory() &&
-          !["node_modules", "dist", "build", "coverage", "+", "generated"].includes(entry.name) &&
-          !/^[.@]/.test(entry.name)
-        )
-          visit(path.join(dir, entry.name));
-      }
-    }
-    visit(packages);
-    return result;
-  }
   const env = {
+    turn: current,
     settings,
     sourceCode,
     text: sourceCode.text,
@@ -152,7 +188,6 @@ export function environment(context) {
     info,
     expectedName,
     resolvePackage,
-    allPackages,
   };
   return env;
 }
@@ -217,7 +252,7 @@ export function localTarget(dir, target) {
   const file = path.resolve(dir, cleanSpecifier(target));
   if (!inside(dir, file)) return null;
   try {
-    if (!inside(fs.realpathSync(dir), fs.realpathSync(file))) return null;
+    if (!inside(realpath(dir), realpath(file))) return null;
   } catch {
     /* Nonexistent targets are reported by the caller. */
   }
