@@ -11,6 +11,8 @@ export interface FlatcapSettings {
   allowSourceDirectory?: boolean;
   /** Path prefix under packagesDir omitted from Cargo [package] names; default: none. */
   crateOwnerPrefix?: string;
+  /** Separator between path segments in expected Cargo crate names; default: "-". */
+  crateNameSeparator?: "-" | "_";
   /** Package paths (relative to packagesDir) temporarily allowed nested Rust src/ trees. */
   allowRustSrcSubfolders?: string[];
   /** Directories (relative to rootDir) whose components/ folders must hold subpackages; default: [packagesDir]. */

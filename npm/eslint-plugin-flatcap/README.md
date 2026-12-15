@@ -87,6 +87,7 @@ settings: {
     wrappersDir: "com/npmjs", // relative to packagesDir
     allowSourceDirectory: false, // opt in to framework src/ layouts
     crateOwnerPrefix: "org/example", // omit from Cargo [package] names; default: none
+    crateNameSeparator: "-", // "-" or "_" between path segments in Cargo crate names; default: "-"
     allowRustSrcSubfolders: ["legacy/crate"], // migration allowlist; remove entries once src/ is flat
     componentRoots: ["apps", "packages", "www"], // relative to rootDir; default: [packagesDir]
     componentFolders: ["components", "_components"], // default
@@ -111,7 +112,7 @@ A Flatcap package may pair `package.json` with `Cargo.toml`. Rust sources live i
 `package-manifest` enforces Rust layout during the manifest walk (including packages with no TypeScript):
 
 - **Home:** `[package]` `Cargo.toml` files under `packagesDir` must sit beside `package.json`.
-- **Name:** `[package].name` matches the package path under `packagesDir`, minus `crateOwnerPrefix`, with segments joined by `-`. Library-name collisions after normalising `-` and `_` are errors. Custom `[lib] name` overrides are rejected.
+- **Name:** `[package].name` matches the package path under `packagesDir`, minus `crateOwnerPrefix`, with path segments joined by `crateNameSeparator` (`"-"` by default, or `"_"` while preserving `-` inside each segment). Library-name collisions after normalising `-` and `_` are errors. Custom `[lib] name` overrides are rejected.
 - **`src/`:** Only in packages with `Cargo.toml`; flat unless the package path is listed in `allowRustSrcSubfolders` during migration (remove the entry once `src/` is flat).
 - **Workspace:** The repository root `Cargo.toml` lists every Rust package in `[workspace].members`. Each Flatcap Rust package also has a `[workspace.dependencies]` entry whose `path` lies under `packagesDir` with the expected crate name (`package =` may rename the key only when it still matches). Root entries without a `path`, or whose `path` lies outside `packagesDir` (generated crates, app crates), form the shared version catalog and are not required to map to Flatcap packages; third-party versions may live in the root table but members are not required to list them. Member manifests use `name.workspace = true` when the root table defines that key; `{ version = ... }` and version strings remain valid for third-party crates. Path dependencies in member manifests are forbidden.
 - **Standalone workspaces:** A Rust package whose own `Cargo.toml` defines `[workspace]` **and** whose directory is listed in the root `[workspace].exclude` is a standalone workspace (for example a Dylint lint library with its own nightly toolchain and `.cargo/config.toml`; Cargo forbids listing a manifest with `[workspace]` in another workspace's `members`). It is exempt from the root `[workspace].members` and `[workspace.dependencies]` requirements; no setting is needed. Its `workspace = true` dependencies resolve against its own `[workspace.dependencies]`, and every other package rule (name, flat `src/`, `__tests__/`, `package.json`, README) still applies. A package with `[workspace]` that is not excluded, or an excluded package without `[workspace]`, is an error that says how to fix it.

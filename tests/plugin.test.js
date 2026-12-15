@@ -879,6 +879,204 @@ test("allowRustSrcSubfolders migration list must be removed once flat", async ()
   });
   assert.match(messages[0].message, /remove org\/example\/rust-flat-migrate from allowRustSrcSubfolders/);
 });
+test("crateNameSeparator supports both '-' (default) and '_' across package, workspace, deps, privacy, and collisions", async () => {
+  function crateRepo(name, separator, files, extraSettings = {}) {
+    const repo = layoutRoot(name, files, {
+      crateOwnerPrefix: "org/example",
+      ...(separator === undefined ? {} : { crateNameSeparator: separator }),
+      ...extraSettings,
+    });
+    const packages = new Set(
+      Object.keys(files)
+        .filter((f) => f.startsWith("packages/") && f.endsWith("/package.json"))
+        .map((f) => path.dirname(f)),
+    );
+    for (const dir of packages) {
+      const loc = dir.slice("packages/".length);
+      const pkgName = `@-/${loc
+        .split("/")
+        .map((s) => s.replace(/^[+@]/, ""))
+        .join(".")}`;
+      if (!files[`${dir}/package.json`]) continue;
+      json(repo.file(`${dir}/package.json`), { name: pkgName, type: "module" });
+      write(repo.file(`${dir}/README.md`), `# ${pkgName}\n`);
+    }
+    return repo;
+  }
+
+  const underscoreFiles = {
+    "packages/org/example/app/modules/workspace-shell/package.json": "{}",
+    "packages/org/example/app/modules/workspace-shell/Cargo.toml":
+      '[package]\nname = "app_modules_workspace-shell"\nversion = "0.1.0"\n',
+    "packages/org/example/app/modules/workspace-shell/src/lib.rs": "pub fn ok() {}\n",
+    "packages/org/example/app/modules/workspace-shell/probe.ts": "export {};\n",
+    "packages/org/example/app/modules/frame/core/package.json": "{}",
+    "packages/org/example/app/modules/frame/core/Cargo.toml":
+      '[package]\nname = "app_modules_frame_core"\nversion = "0.1.0"\n\n[dependencies]\napp_modules_workspace-shell = { workspace = true }\n',
+    "packages/org/example/app/modules/frame/core/src/lib.rs": "pub fn ok() {}\n",
+    "packages/org/example/app/modules/frame/core/probe.ts": "export {};\n",
+    "Cargo.toml": `[workspace]
+members = [
+  "packages/org/example/app/modules/workspace-shell",
+  "packages/org/example/app/modules/frame/core"
+]
+
+[workspace.dependencies.app_modules_workspace-shell]
+path = "packages/org/example/app/modules/workspace-shell"
+
+[workspace.dependencies.app_modules_frame_core]
+path = "packages/org/example/app/modules/frame/core"
+`,
+  };
+
+  // Passing with crateNameSeparator: "_"
+  const underscoreOk = crateRepo("rust-sep-underscore-ok", "_", underscoreFiles);
+  assert.deepEqual(await underscoreOk.messages("package-manifest"), []);
+  assert.deepEqual(
+    await underscoreOk.messages(
+      "package-manifest",
+      underscoreOk.file("packages/org/example/app/modules/frame/core/probe.ts"),
+    ),
+    [],
+  );
+
+  // Default (omitted) and explicit "-" reject "_" crate names and workspace keys.
+  for (const [label, sep] of [
+    ["default", undefined],
+    ["dash", "-"],
+  ]) {
+    const rejected = crateRepo(`rust-sep-reject-${label}`, sep, underscoreFiles);
+    const rootText = texts(await rejected.messages("package-manifest")).join("\n");
+    assert.match(rootText, /\[workspace\.dependencies\]\.app_modules_workspace-shell crate name must be app-modules-workspace-shell/);
+    assert.match(rootText, /\[workspace\.dependencies\]\.app_modules_frame_core crate name must be app-modules-frame-core/);
+    assert.match(rootText, /\[package\] name must be app-modules-workspace-shell/);
+    assert.match(rootText, /\[package\] name must be app-modules-frame-core/);
+  }
+
+  // With crateNameSeparator: "_", dash-joined names and missing dep keys fail, while package = rename passes.
+  const underscoreBad = crateRepo("rust-sep-underscore-bad", "_", {
+    "packages/org/example/app/modules/workspace-shell/package.json": "{}",
+    "packages/org/example/app/modules/workspace-shell/Cargo.toml":
+      '[package]\nname = "app-modules-workspace-shell"\nversion = "0.1.0"\n',
+    "packages/org/example/app/modules/workspace-shell/src/lib.rs": "pub fn ok() {}\n",
+    "packages/org/example/app/modules/workspace-shell/probe.ts": "export {};\n",
+    "packages/org/example/app/modules/frame/core/package.json": "{}",
+    "packages/org/example/app/modules/frame/core/Cargo.toml":
+      '[package]\nname = "app_modules_frame_core"\nversion = "0.1.0"\n\n[dependencies]\napp-modules-workspace-shell = { workspace = true }\n',
+    "packages/org/example/app/modules/frame/core/src/lib.rs": "pub fn ok() {}\n",
+    "packages/org/example/app/modules/frame/core/probe.ts": "export {};\n",
+    "packages/org/example/app/modules/renamed/package.json": "{}",
+    "packages/org/example/app/modules/renamed/Cargo.toml":
+      '[package]\nname = "app_modules_renamed"\nversion = "0.1.0"\n',
+    "packages/org/example/app/modules/renamed/src/lib.rs": "pub fn ok() {}\n",
+    "Cargo.toml": `[workspace]
+members = [
+  "packages/org/example/app/modules/workspace-shell",
+  "packages/org/example/app/modules/frame/core",
+  "packages/org/example/app/modules/renamed"
+]
+
+[workspace.dependencies.app-modules-workspace-shell]
+path = "packages/org/example/app/modules/workspace-shell"
+
+[workspace.dependencies.app_modules_frame_core]
+path = "packages/org/example/app/modules/frame/core"
+
+[workspace.dependencies.renamed_alias]
+path = "packages/org/example/app/modules/renamed"
+package = "app_modules_renamed"
+`,
+  });
+  const badText = texts(await underscoreBad.messages("package-manifest")).join("\n");
+  assert.match(badText, /\[workspace\.dependencies\]\.app-modules-workspace-shell crate name must be app_modules_workspace-shell/);
+  assert.match(badText, /\[package\] name must be app_modules_workspace-shell/);
+  assert.ok(!badText.includes("renamed_alias"), badText);
+  const depBad = texts(
+    await underscoreBad.messages(
+      "package-manifest",
+      underscoreBad.file("packages/org/example/app/modules/frame/core/probe.ts"),
+    ),
+  );
+  assert.equal(depBad.length, 0, JSON.stringify(depBad));
+
+  // Member workspace = true missing from root [workspace.dependencies]
+  write(
+    underscoreBad.file("packages/org/example/app/modules/frame/core/Cargo.toml"),
+    '[package]\nname = "app_modules_frame_core"\nversion = "0.1.0"\n\n[dependencies]\napp_modules_workspace-shell = { workspace = true }\n',
+  );
+  const missingDepText = texts(
+    await underscoreBad.messages(
+      "package-manifest",
+      underscoreBad.file("packages/org/example/app/modules/frame/core/probe.ts"),
+    ),
+  ).join("\n");
+  assert.match(missingDepText, /app_modules_workspace-shell is missing from root \[workspace\.dependencies\]/);
+
+  // Explicit "-" works for dash-joined names with segment-internal "-"
+  const dashOk = crateRepo("rust-sep-dash-ok", "-", {
+    "packages/org/example/app/modules/workspace-shell/package.json": "{}",
+    "packages/org/example/app/modules/workspace-shell/Cargo.toml":
+      '[package]\nname = "app-modules-workspace-shell"\nversion = "0.1.0"\n',
+    "packages/org/example/app/modules/workspace-shell/src/lib.rs": "pub fn ok() {}\n",
+    "Cargo.toml": `[workspace]
+members = ["packages/org/example/app/modules/workspace-shell"]
+
+[workspace.dependencies.app-modules-workspace-shell]
+path = "packages/org/example/app/modules/workspace-shell"
+`,
+  });
+  assert.deepEqual(await dashOk.messages("package-manifest"), []);
+
+  // Privacy and library-name collision checks work with crateNameSeparator: "_"
+  const privacyAndCollision = crateRepo("rust-sep-underscore-privacy", "_", {
+    "packages/org/example/privacy/app/_context/package.json": "{}",
+    "packages/org/example/privacy/app/_context/Cargo.toml":
+      '[package]\nname = "privacy_app__context"\nversion = "0.1.0"\n',
+    "packages/org/example/privacy/app/_context/src/lib.rs": "pub fn ok() {}\n",
+    "packages/org/example/privacy/consumer/package.json": "{}",
+    "packages/org/example/privacy/consumer/Cargo.toml":
+      '[package]\nname = "privacy_consumer"\nversion = "0.1.0"\n\n[dependencies]\nprivacy_app__context = { workspace = true }\n',
+    "packages/org/example/privacy/consumer/src/lib.rs": "pub fn ok() {}\n",
+    "packages/org/example/privacy/consumer/probe.ts": "export {};\n",
+    "packages/org/example/foo/bar/package.json": "{}",
+    "packages/org/example/foo/bar/Cargo.toml":
+      '[package]\nname = "foo_bar"\nversion = "0.1.0"\n',
+    "packages/org/example/foo/bar/src/lib.rs": "pub fn ok() {}\n",
+    "packages/org/example/foo-bar/package.json": "{}",
+    "packages/org/example/foo-bar/Cargo.toml":
+      '[package]\nname = "foo-bar"\nversion = "0.1.0"\n',
+    "packages/org/example/foo-bar/src/lib.rs": "pub fn ok() {}\n",
+    "Cargo.toml": `[workspace]
+members = [
+  "packages/org/example/privacy/app/_context",
+  "packages/org/example/privacy/consumer",
+  "packages/org/example/foo/bar",
+  "packages/org/example/foo-bar"
+]
+
+[workspace.dependencies.privacy_app__context]
+path = "packages/org/example/privacy/app/_context"
+
+[workspace.dependencies.privacy_consumer]
+path = "packages/org/example/privacy/consumer"
+
+[workspace.dependencies.foo_bar]
+path = "packages/org/example/foo/bar"
+
+[workspace.dependencies.foo-bar]
+path = "packages/org/example/foo-bar"
+`,
+  });
+  const privacyText = texts(
+    await privacyAndCollision.messages(
+      "package-manifest",
+      privacyAndCollision.file("packages/org/example/privacy/consumer/probe.ts"),
+    ),
+  ).join("\n");
+  assert.match(privacyText, /protected to @-\/org\.example\.privacy\.app/);
+  const collisionText = texts(await privacyAndCollision.messages("package-manifest")).join("\n");
+  assert.match(collisionText, /crate library name collides with/);
+});
 function layoutRoot(name, files, settings = {}) {
   const dir = path.join(root, name);
   json(path.join(dir, "package.json"), { private: true, type: "module", workspaces: ["packages/*"] });
@@ -1067,7 +1265,7 @@ test("published types work without ESLint and are assignable to an ESLint flat c
   );
   const isolated = write(
     path.join(root, "typecheck.mts"),
-    `import plugin from ${JSON.stringify(declaration)}; const config: { jsPlugins: string[] } = plugin.configs.oxlint; void config;`,
+    `import plugin, { type FlatcapSettings } from ${JSON.stringify(declaration)}; const config: { jsPlugins: string[] } = plugin.configs.oxlint; const settings: FlatcapSettings = { crateNameSeparator: "_", crateOwnerPrefix: "dev/improve" }; const dashSettings: FlatcapSettings = { crateNameSeparator: "-" }; void config; void settings; void dashSettings;`,
   );
   execFileSync(
     process.execPath,

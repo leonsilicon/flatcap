@@ -27,6 +27,10 @@ export function packagePathKey(env, dir) {
   return segments(path.relative(env.packages, dir)).join("/");
 }
 
+export function crateNameSeparator(env) {
+  return env.settings.crateNameSeparator === "_" ? "_" : "-";
+}
+
 export function expectedCrateName(env, dir) {
   const prefix = (env.settings.crateOwnerPrefix ?? "").replace(/\\/g, "/").replace(/\/$/, "");
   let parts = segments(path.relative(env.packages, dir)).map((s) => s.replace(/^[+@]/, ""));
@@ -35,7 +39,7 @@ export function expectedCrateName(env, dir) {
     if (parts.slice(0, prefixParts.length).join("/") === prefixParts.join("/"))
       parts = parts.slice(prefixParts.length);
   }
-  return parts.join("-");
+  return parts.join(crateNameSeparator(env));
 }
 
 export function readCargo(file) {
