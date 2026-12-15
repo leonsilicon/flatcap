@@ -62,3 +62,10 @@ packages/
 ```
 
 `<scope>` should be equal to the `@scope` you use for your flatcap packages. In this example, it would be `leonsilicon`.
+
+## Releasing eslint-plugin-flatcap
+
+Bump the version in `npm/eslint-plugin-flatcap/package.json` in a commit on `main`, push it, then push `main` to
+`production` (`npm run release:plugin`). The Release workflow checks and tests the plugin and publishes it to npm with
+trusted publishing (no npm token), then tags the commit `eslint-plugin-flatcap@<version>`. A version already on npm is
+skipped.

@@ -9,7 +9,7 @@
     "test": "node --test",
     "check": "eslint .",
     "pack:plugin": "npm pack --workspace eslint-plugin-flatcap",
-    "release:plugin": "npm run check && npm test && npm publish --workspace eslint-plugin-flatcap"
+    "release:plugin": "git push origin main:production"
   },
   "devDependencies": {
     "@typescript-eslint/parser": "^8.72.1",

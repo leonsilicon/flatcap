@@ -1,0 +1,58 @@
+name: Release
+
+# Publishes eslint-plugin-flatcap to npm through trusted publishing (OIDC, no token) when main is pushed to
+# production: bump npm/eslint-plugin-flatcap/package.json on main, then `git push origin main:production`.
+on:
+  push:
+    branches:
+      - production
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish eslint-plugin-flatcap
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+
+      - name: Require commit on main
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Release commit $GITHUB_SHA is not contained in origin/main."
+            exit 1
+          fi
+
+      - name: Require npm with trusted publishing (>= 11.5.1)
+        run: |
+          npm --version
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)"
+
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+
+      - name: Publish unless this version is on npm
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./npm/eslint-plugin-flatcap/package.json').version")"
+          if npm view "eslint-plugin-flatcap@$VERSION" version >/dev/null 2>&1; then
+            echo "eslint-plugin-flatcap@$VERSION is already on npm; nothing to publish."
+            exit 0
+          fi
+          npm publish --workspace eslint-plugin-flatcap
+          git tag "eslint-plugin-flatcap@$VERSION"
+          git push origin "eslint-plugin-flatcap@$VERSION"
