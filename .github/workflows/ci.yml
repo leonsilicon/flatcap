@@ -26,7 +26,7 @@ jobs:
         with:
           node-version: 24
           cache: npm
-      - run: rustup toolchain install stable --profile minimal --component clippy rustfmt && rustup default stable
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - uses: actions/cache@v4
         with:
           path: |
