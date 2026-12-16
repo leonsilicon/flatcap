@@ -75,7 +75,8 @@ skipped.
 
 `crates/flatcap-check` is a Rust port of the plugin's rules; `npm/flatcap-check` is its npm launcher, with the binaries
 in `npm/flatcap-check-darwin-arm64` and `npm/flatcap-check-linux-x64-gnu`. It checks a whole workspace in one parallel
-pass instead of once per linted file. See `npm/flatcap-check/README.md`. Editors lose inline Flatcap diagnostics when a
+pass instead of once per linted file, and adds rules of its own that find Rust name-resolution errors before a
+compile (`crates/flatcap-check/src/resolve*.rs`). See `npm/flatcap-check/README.md`. Editors lose inline Flatcap diagnostics when a
 repository uses it instead of the plugin; a language server is planned.
 
 - **Keeping it identical:** the plugin's test suite doubles as a differential test:

@@ -76,7 +76,10 @@ export function compare({ root, settings = {}, ignore = [], binary, oxlint, show
       maxBuffer: 1 << 29,
     });
     if (run.status !== 0 && run.status !== 1) throw new Error(`flatcap-check failed (${run.status}): ${run.stderr}`);
-    const actual = JSON.parse(run.stdout).map((f) => key(f.file, f.ruleId, f.start, f.end, f.message));
+    // The binary also has rules of its own (the Rust name-resolution rules), which the plugin has no part in.
+    const actual = JSON.parse(run.stdout)
+      .filter((f) => rules.includes(f.ruleId.replace(/^flatcap\//, "")))
+      .map((f) => key(f.file, f.ruleId, f.start, f.end, f.message));
 
     const count = (list) => list.reduce((map, k) => map.set(k, (map.get(k) ?? 0) + 1), new Map());
     const want = count(expected);

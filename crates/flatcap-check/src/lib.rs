@@ -7,6 +7,10 @@ pub mod json;
 pub mod layout;
 pub mod manifest;
 pub mod paths;
+pub mod resolve;
+mod resolve_cargo;
+mod resolve_cfg;
+mod resolve_facts;
 pub mod rules;
 pub mod rust;
 pub mod settings;
@@ -34,12 +38,12 @@ pub struct Finding {
 }
 
 /// Line and UTF-16 column (both 1-based) of a byte offset, as ESLint reports them.
-struct LineIndex {
+pub(crate) struct LineIndex {
     starts: Vec<usize>,
 }
 
 impl LineIndex {
-    fn new(text: &str) -> Self {
+    pub(crate) fn new(text: &str) -> Self {
         let mut starts = vec![0];
         let bytes = text.as_bytes();
         let mut i = 0;
@@ -65,7 +69,7 @@ impl LineIndex {
         LineIndex { starts }
     }
 
-    fn position(&self, text: &str, offset: usize) -> (usize, usize) {
+    pub(crate) fn position(&self, text: &str, offset: usize) -> (usize, usize) {
         let offset = offset.min(text.len());
         let line = self.starts.partition_point(|&s| s <= offset) - 1;
         let column = text[self.starts[line]..offset].encode_utf16().count() + 1;

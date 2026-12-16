@@ -1,5 +1,5 @@
 use clap::{Parser, ValueEnum};
-use flatcap_check::{check_files, paths, settings::Settings, CODE_EXTENSIONS};
+use flatcap_check::{check_files, paths, resolve, settings::Settings, CODE_EXTENSIONS};
 use ignore::overrides::OverrideBuilder;
 use ignore::WalkBuilder;
 use std::path::PathBuf;
@@ -28,9 +28,59 @@ struct Args {
     ignore_patterns: Vec<String>,
     #[arg(long, value_enum, default_value = "text")]
     format: Format,
+    /// Report only this rule (repeatable), by name with or without `flatcap/`. `rust-resolve` selects
+    /// the Rust name-resolution rules, which need no JavaScript or TypeScript to be read.
+    #[arg(long = "rule")]
+    rules: Vec<String>,
+    /// For the Rust rules, leave out code that only other platforms compile: a target triple such as
+    /// aarch64-linux-android, or `host`.
+    #[arg(long)]
+    target: Option<String>,
+    /// For the Rust rules, leave out test, bench and example targets and `#[cfg(test)]` code, which
+    /// `cargo build` never compiles.
+    #[arg(long)]
+    no_tests: bool,
     /// Print the files that would be checked, one per line, and exit.
     #[arg(long)]
     list_files: bool,
+}
+
+/// Every rule of the JavaScript and TypeScript pass, as `rules.rs` names them.
+const FILE_RULES: [&str; 15] = [
+    "component-packages",
+    "flat-package-files",
+    "generated-files",
+    "no-encapsulation-violating-imports",
+    "no-export-from-private-file",
+    "no-relative-imports",
+    "no-undeclared-dependencies",
+    "no-unpackaged-files",
+    "no-unresolved-imports",
+    "no-workspace-import-bypass",
+    "package-manifest",
+    "package-name",
+    "package-name-matches-path",
+    "private-script-files",
+    "public-entrypoints",
+];
+
+/// The rules to report, or `None` for all of them.
+fn selected_rules(args: &[String]) -> Result<Option<Vec<String>>, String> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let mut selected = Vec::new();
+    for arg in args {
+        let name = arg.strip_prefix("flatcap/").unwrap_or(arg);
+        if name == "rust-resolve" {
+            selected.extend(resolve::RULES.iter().map(|r| r.to_string()));
+        } else if FILE_RULES.contains(&name) || resolve::RULES.contains(&name) {
+            selected.push(name.to_string());
+        } else {
+            return Err(format!("unknown rule {arg}"));
+        }
+    }
+    Ok(Some(selected))
 }
 
 fn load_settings(raw: Option<&str>) -> Result<Settings, String> {
@@ -48,6 +98,31 @@ fn load_settings(raw: Option<&str>) -> Result<Settings, String> {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    let rules = match selected_rules(&args.rules) {
+        Ok(rules) => rules,
+        Err(message) => {
+            eprintln!("flatcap-check: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let platform = match args.target.as_deref() {
+        None => None,
+        Some(target) => {
+            let platform = if target == "host" {
+                resolve::Platform::host()
+            } else {
+                resolve::Platform::of_triple(target)
+            };
+            if platform.is_none() {
+                eprintln!("flatcap-check: unsupported --target {target}");
+                return ExitCode::from(2);
+            }
+            platform
+        }
+    };
+    let selects = |name: &str| rules.as_ref().is_none_or(|r| r.iter().any(|s| s == name));
+    let file_rules = FILE_RULES.iter().any(|name| selects(name));
+    let rust_rules = resolve::RULES.iter().any(|name| selects(name));
     let settings = match load_settings(args.settings.as_deref()) {
         Ok(settings) => settings,
         Err(message) => {
@@ -91,7 +166,7 @@ fn main() -> ExitCode {
         }
     };
     let mut files: Vec<PathBuf> = Vec::new();
-    for root in &roots {
+    for root in roots.iter().filter(|_| file_rules || args.list_files) {
         let mut walker = WalkBuilder::new(root);
         walker
             .overrides(overrides.clone())
@@ -121,7 +196,43 @@ fn main() -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let findings = check_files(settings, cwd.clone(), &files);
+    // The Rust rules read other files and share nothing with the file rules, so both run at once.
+    let (mut findings, report) = std::thread::scope(|scope| {
+        let rust = rust_rules.then(|| {
+            let roots = &roots;
+            scope.spawn(move || {
+                resolve::check(
+                    roots,
+                    &resolve::Options {
+                        platform,
+                        tests: !args.no_tests,
+                    },
+                )
+            })
+        });
+        let findings = check_files(settings, cwd.clone(), &files);
+        let report = rust.map(|thread| {
+            thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        (findings, report)
+    });
+    let mut crates = 0;
+    if let Some(report) = report {
+        crates = report.crates;
+        findings.extend(report.findings);
+        findings.sort_by(|a, b| {
+            (&a.file, a.start, &a.rule_id, &a.message)
+                .cmp(&(&b.file, b.start, &b.rule_id, &b.message))
+        });
+    }
+    if let Some(rules) = &rules {
+        findings.retain(|f| {
+            let name = f.rule_id.strip_prefix("flatcap/").unwrap_or(&f.rule_id);
+            rules.iter().any(|r| r == name)
+        });
+    }
     match args.format {
         Format::Json => println!("{}", serde_json::to_string_pretty(&findings).unwrap()),
         Format::Text => {
@@ -131,10 +242,21 @@ fn main() -> ExitCode {
                     f.file, f.line, f.column, f.rule_id, f.message
                 );
             }
+            let mut checked = Vec::new();
+            if file_rules {
+                checked.push(format!("{} files", files.len()));
+            }
+            if crates > 0 {
+                checked.push(format!("{crates} Rust crates"));
+            }
             eprintln!(
-                "flatcap-check: {} findings in {} files",
+                "flatcap-check: {} findings in {}",
                 findings.len(),
-                files.len()
+                if checked.is_empty() {
+                    "0 Rust crates".to_string()
+                } else {
+                    checked.join(" and ")
+                }
             );
         }
     }

@@ -18,16 +18,20 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 dashmap = "6"
+globset = "0.4"
 ignore = "0.4"
 oxc_allocator = "0.139"
 oxc_ast = "0.139"
 oxc_ast_visit = "0.139"
 oxc_parser = "0.139"
 oxc_span = "0.139"
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+quote = { version = "1", default-features = false }
 rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit"] }
 toml = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
