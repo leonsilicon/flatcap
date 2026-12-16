@@ -491,6 +491,13 @@ test("private scripts cannot export, but can declare a TypeScript module marker"
 });
 test("public APIs only re-export; wrappers may use export *", async () => {
   await expect("public-entrypoints", 'export { value } from "#impl";', [], app.file("+.ts"));
+  await expect("public-entrypoints", "export {};", [], app.file("+.ts"));
+  await expect(
+    "public-entrypoints",
+    "export {}; export const value = 1;",
+    ["implementationInEntrypoint"],
+    app.file("+.ts"),
+  );
   await expect(
     "public-entrypoints",
     'export * from "#impl";',

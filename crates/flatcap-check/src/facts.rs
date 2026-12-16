@@ -29,6 +29,8 @@ pub struct TopStatement {
     pub end: u32,
     pub source: Option<Spec>,
     pub has_declaration: bool,
+    /// `export {}`: the TypeScript module marker, not a public API.
+    pub module_marker: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +182,7 @@ fn top_statement(statement: &Statement) -> TopStatement {
             end: span.end,
             source: Some(string_spec(&d.source)),
             has_declaration: false,
+            module_marker: false,
         },
         Statement::ExportNamedDeclaration(d) => TopStatement {
             kind: StmtKind::ExportNamed,
@@ -187,6 +190,7 @@ fn top_statement(statement: &Statement) -> TopStatement {
             end: span.end,
             source: d.source.as_ref().map(string_spec),
             has_declaration: d.declaration.is_some(),
+            module_marker: d.declaration.is_none() && d.source.is_none() && d.specifiers.is_empty(),
         },
         _ => TopStatement {
             kind: StmtKind::Other,
@@ -194,6 +198,7 @@ fn top_statement(statement: &Statement) -> TopStatement {
             end: span.end,
             source: None,
             has_declaration: false,
+            module_marker: false,
         },
     }
 }
@@ -227,6 +232,7 @@ pub fn parse(path: &Path, text: &str) -> Option<Facts> {
             end: directive.span.end,
             source: None,
             has_declaration: false,
+            module_marker: false,
         });
     }
     for statement in &program.body {

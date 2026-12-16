@@ -19,7 +19,7 @@ Install [`eslint-plugin-flatcap`](./npm/eslint-plugin-flatcap/README.md) to enfo
 - Packages must be flat. All of a package's code files should be next to the package's `package.json` file.
   - For certain files (such as assets), you can use a folder prefixed with an at sign (e.g. `@assets`) to mark a directory as belonging to the package.
   - Files that are exported from the package must start with a `+`, and must match the exported path in the package.json `"exports"` property. `+.ts` should be used for the root (`"."`) path.
-    - These `+` prefixed files should ONLY contain re-exports.
+    - These `+` prefixed files should ONLY contain re-exports. A package with nothing to export (say, one holding only native code) may give `+.ts` just `export {};`, the TypeScript module marker. A Rust package (`Cargo.toml` with `[package]` beside `package.json`) needs no `"exports"`, `"imports"` or `+.ts` at all.
     - For simple nested path exports, you can replace slashes with double underscores (e.g. `import pkg from "@-/com.leonsilicon.myapp.lib.db/sqlite-core/migrator"` -> `com/leonsilicon/myapp/lib/db/+sqlite-core__migrator.ts` to maintain a flat package.
     - For complex nested path exports, you can use a folder named `+` and mirror the exact export structure inside that folder (without having to prefix any of those files with `+`, e.g. `com/leonsilicon/myapp/lib/db/+/sqlite-core/migrator.ts`)
   - "Internal" subpaths (e.g. exposing an internal function for testing purposes) can use a `+_` prefix, e.g. `+_core.ts` and imported via `my-pkg/_core`

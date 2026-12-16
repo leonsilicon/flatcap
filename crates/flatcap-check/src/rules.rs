@@ -531,7 +531,8 @@ fn public_entrypoints(env: &Env, facts: &Facts, r: &mut Reporter) {
                 statement.end,
             );
         }
-        if !entry {
+        // `export {}` is the TypeScript module marker: a package with nothing to export may have only that.
+        if !entry || statement.module_marker {
             continue;
         }
         let reexport = matches!(statement.kind, StmtKind::ExportNamed | StmtKind::ExportAll)

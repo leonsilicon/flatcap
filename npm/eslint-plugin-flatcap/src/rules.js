@@ -579,6 +579,14 @@ export const rules = {
           if (statement.type === "ExportAllDeclaration" && !env.wrapper)
             report(context, statement, "wildcardExport");
           if (!entry) continue;
+          // `export {}` is the TypeScript module marker: a package with nothing to export may have only that.
+          if (
+            statement.type === "ExportNamedDeclaration" &&
+            !statement.declaration &&
+            !statement.source &&
+            statement.specifiers.length === 0
+          )
+            continue;
           if (
             !(
               ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(statement.type) &&
