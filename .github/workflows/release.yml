@@ -162,7 +162,7 @@ jobs:
         run: |
           set -euo pipefail
           for platform in darwin-arm64 linux-x64-gnu; do
-            install -m 755 "binaries/flatcap-check-$platform/flatcap-check" "npm/flatcap-check-$platform/bin/flatcap-check"
+            install -D -m 755 "binaries/flatcap-check-$platform/flatcap-check" "npm/flatcap-check-$platform/bin/flatcap-check"
           done
 
       - name: Publish the platform packages, then the launcher
