@@ -1,6 +1,6 @@
 {
   "name": "eslint-plugin-flatcap",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Reusable Flatcap monorepo architecture rules for ESLint, Oxlint, and Vite+",
   "keywords": [
     "architecture",
