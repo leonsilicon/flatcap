@@ -95,7 +95,7 @@ jobs:
       matrix:
         include:
           - package: darwin-arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
           - package: linux-x64-gnu
             os: ubuntu-22.04
