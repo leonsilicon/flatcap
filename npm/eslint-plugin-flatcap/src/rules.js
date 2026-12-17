@@ -248,7 +248,17 @@ function foreignSource(env, specifier, seen = new Set()) {
   }
   if (relativeSpecifier(specifier) || path.isAbsolute(specifier) || specifier.startsWith("file:"))
     return null;
-  return packageName(specifier) === env.owner.name ? null : specifier;
+  const name = packageName(specifier);
+  const own = env.owner.name;
+  // A package's own protected or private descendants are its implementation: only it can import them.
+  const restrictedChild =
+    own &&
+    name.startsWith(`${own}.`) &&
+    name
+      .slice(own.length + 1)
+      .split(".")
+      .some((part) => part.startsWith("_"));
+  return name === own || restrictedChild ? null : specifier;
 }
 
 /** The identifier a value or type expression only names: `x`, `x.y.z`, `X`, `X.Y`. */
@@ -620,6 +630,9 @@ export const rules = {
             ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(statement.type) &&
             statement.source
           ) {
+            // `export {} from "x"` loads x (its types, for `export type {}`) and exports no name.
+            if (statement.type === "ExportNamedDeclaration" && statement.specifiers.length === 0)
+              continue;
             const specifier = foreignSource(env, statement.source.value);
             if (specifier) report(context, statement, "reexportFrom", { specifier });
           } else if (statement.type === "ExportNamedDeclaration" && !statement.declaration) {

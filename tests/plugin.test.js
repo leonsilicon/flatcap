@@ -540,7 +540,15 @@ test("packages never re-export another package; npm wrappers do", async () => {
   await expect(rule, 'export { value } from "@-/org.example.app";', [], app.file());
   await expect(rule, 'import { value } from "@-/org.example.other"; const x = value; export { x };', [], app.file());
   await expect(rule, 'export { value } from "@-/org.example.other";', ["reexportFrom"], app.file());
+  // Its own protected and private descendants are the package's implementation; other children are packages of their own.
+  await expect(rule, 'export { value } from "@-/org.example.app._context";', [], app.file());
+  await expect(rule, 'import { value } from "@-/org.example.app.__parts.key"; export { value };', [], app.file());
+  await expect(rule, 'export { value } from "@-/org.example.app.child";', ["reexportFrom"], app.file());
+  await expect(rule, 'export { value } from "@-/org.example.app.entry";', ["reexportFrom"], app.file());
+  await expect(rule, 'export { value } from "@-/org.example.app._context";', ["reexportFrom"], other.file());
   await expect(rule, 'export * from "@-/org.example.other";', ["reexportFrom"], app.file());
+  await expect(rule, 'export type {} from "upstream/types";', [], app.file());
+  await expect(rule, 'export {} from "upstream";', [], app.file());
   await expect(rule, 'export * as other from "upstream";', ["reexportFrom"], app.file());
   await expect(rule, 'export type { Value } from "upstream";', ["reexportFrom"], app.file());
   await expect(rule, 'export { value } from "#other";', ["reexportFrom"], aliased.file());

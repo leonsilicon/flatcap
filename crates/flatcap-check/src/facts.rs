@@ -31,6 +31,8 @@ pub struct TopStatement {
     pub has_declaration: bool,
     /// `export {}`: the TypeScript module marker, not a public API.
     pub module_marker: bool,
+    /// `export {} from "x"`: loads `x` (its types, for `export type {}`) and exports no name.
+    pub exports_nothing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +197,7 @@ fn top_statement(statement: &Statement) -> TopStatement {
             source: Some(string_spec(&d.source)),
             has_declaration: false,
             module_marker: false,
+            exports_nothing: false,
         },
         Statement::ExportNamedDeclaration(d) => TopStatement {
             kind: StmtKind::ExportNamed,
@@ -203,6 +206,7 @@ fn top_statement(statement: &Statement) -> TopStatement {
             source: d.source.as_ref().map(string_spec),
             has_declaration: d.declaration.is_some(),
             module_marker: d.declaration.is_none() && d.source.is_none() && d.specifiers.is_empty(),
+            exports_nothing: d.declaration.is_none() && d.specifiers.is_empty(),
         },
         _ => TopStatement {
             kind: StmtKind::Other,
@@ -211,6 +215,7 @@ fn top_statement(statement: &Statement) -> TopStatement {
             source: None,
             has_declaration: false,
             module_marker: false,
+            exports_nothing: false,
         },
     }
 }
@@ -324,6 +329,7 @@ pub fn parse(path: &Path, text: &str) -> Option<Facts> {
             source: None,
             has_declaration: false,
             module_marker: false,
+            exports_nothing: false,
         });
     }
     for statement in &program.body {

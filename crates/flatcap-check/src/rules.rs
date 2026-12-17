@@ -541,7 +541,16 @@ fn foreign_source(env: &Env, specifier: &str, seen: &mut Vec<String>) -> Option<
     {
         return None;
     }
-    (owner.name.as_deref() != Some(package_name(specifier).as_str())).then(|| specifier.to_string())
+    let name = package_name(specifier);
+    let own = owner.name.as_deref().unwrap_or("");
+    // A package's own protected or private descendants are its implementation: only it can import them.
+    let restricted_child = !own.is_empty()
+        && name
+            .strip_prefix(own)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|rest| rest.split('.').any(|part| part.starts_with('_')));
+    (Some(name.as_str()) != owner.name.as_deref() && !restricted_child)
+        .then(|| specifier.to_string())
 }
 
 fn no_cross_package_reexports(env: &Env, facts: &Facts, r: &mut Reporter) {
@@ -552,6 +561,9 @@ fn no_cross_package_reexports(env: &Env, facts: &Facts, r: &mut Reporter) {
         let Some(source) = &statement.source else {
             continue;
         };
+        if statement.exports_nothing {
+            continue;
+        }
         if let Some(specifier) = foreign_source(env, &source.value, &mut Vec::new()) {
             r.report(
                 "no-cross-package-reexports",
