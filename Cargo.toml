@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/flatcap-check"]
+members = ["crates/flatcap"]
 
 [profile.release]
 lto = "thin"

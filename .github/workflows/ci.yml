@@ -1,45 +1,26 @@
-name: Plugin checks
+name: Checks
 on:
   push:
   pull_request:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        node: [20, 22, 24, 26]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-      - run: npm ci
-      - run: npm run check
-      - run: npm test
-      - run: npm run pack:plugin -- --dry-run
-  rust:
-    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             target
-          key: flatcap-check-ci-${{ hashFiles('Cargo.lock') }}
+          key: flatcap-ci-${{ hashFiles('Cargo.lock') }}
       - run: cargo fmt --check
-      - run: cargo clippy --locked --release -p flatcap-check -- -D warnings
-      - run: cargo test --locked --release -p flatcap-check
-      - run: cargo build --locked --release -p flatcap-check
-      - run: npm ci
-      # The plugin's own tests, with every lint also run through the Rust checker, which must agree.
-      - run: node --test tests/plugin.test.js
-        env:
-          FLATCAP_CHECK_BINARY: ${{ github.workspace }}/target/release/flatcap-check
-      - run: npm pack ./npm/flatcap-check ./npm/flatcap-check-darwin-arm64 ./npm/flatcap-check-linux-x64-gnu --dry-run
+      - run: cargo clippy --locked --release -p flatcap -- -D warnings
+      - run: cargo test --locked --release -p flatcap
+      - run: cargo build --locked --release -p flatcap
+      # The rule suite, run against the release binary.
+      - run: node --test tests/
+      - run: npm pack ./npm/flatcap ./npm/flatcap-darwin-arm64 ./npm/flatcap-linux-x64-gnu --dry-run

@@ -1,0 +1,21 @@
+{
+  "name": "flatcap-linux-x64-gnu",
+  "version": "0.4.0",
+  "description": "The flatcap binary for linux (x64, glibc)",
+  "homepage": "https://github.com/leonsilicon/flatcap#readme",
+  "bugs": "https://github.com/leonsilicon/flatcap/issues",
+  "license": "MIT",
+  "author": "Leon Si",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leonsilicon/flatcap.git",
+    "directory": "npm/flatcap-linux-x64-gnu"
+  },
+  "files": ["bin", "README.md", "LICENSE"],
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "libc": ["glibc"],
+  "publishConfig": {
+    "access": "public"
+  }
+}

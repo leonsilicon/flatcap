@@ -1,22 +1,10 @@
 {
   "name": "flatcap-development",
   "private": true,
-  "workspaces": [
-    "npm/eslint-plugin-flatcap"
-  ],
   "type": "module",
   "scripts": {
-    "test": "node --test",
-    "check": "eslint .",
-    "pack:plugin": "npm pack --workspace eslint-plugin-flatcap",
-    "release:plugin": "git push origin main:production",
-    "test:differential": "cargo build --release && FLATCAP_CHECK_BINARY=$PWD/target/release/flatcap-check node --test tests/plugin.test.js"
-  },
-  "devDependencies": {
-    "@typescript-eslint/parser": "^8.72.1",
-    "eslint": "^10.14.0",
-    "eslint9": "npm:eslint@^9",
-    "oxlint": "^1.90.0",
-    "typescript": "^6.0.3"
+    "build": "cargo build --release",
+    "test": "cargo build --release && cargo test --release && node --test tests/",
+    "release": "git push origin main:production"
   }
 }

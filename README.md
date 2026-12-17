@@ -7,7 +7,7 @@
 
 Rules for a flatcap monorepo:
 
-Install [`eslint-plugin-flatcap`](./npm/eslint-plugin-flatcap/README.md) to enforce these conventions with ESLint, Oxlint, or Vite+. The recommended presets replace per-repository validation scripts.
+[`flatcap`](./npm/flatcap/README.md) checks these conventions: `npm install --save-dev flatcap`, then `npx flatcap check` from a task, a hook or CI.
 
 - Package names should be in reverse DNS format, and the scope should be `-` (e.g. `@-/com.leonsilicon.myapp.component.ui.button`). These scoped packages should all live in `packages/`. The name of the package should reflect its location in the filesystem, where each path segment maps to a folder name.
 - To define an **internal package**, use a path segment that starts with `_`
@@ -65,29 +65,21 @@ packages/
 
 `<scope>` should be equal to the `@scope` you use for your flatcap packages. In this example, it would be `leonsilicon`.
 
-## Releasing eslint-plugin-flatcap
+## The flatcap CLI
 
-Bump the version in `npm/eslint-plugin-flatcap/package.json` in a commit on `main`, push it, then push `main` to
-`production` (`npm run release:plugin`). The Release workflow checks and tests the plugin and publishes it to npm with
-trusted publishing (no npm token), then tags the commit `eslint-plugin-flatcap@<version>`. A version already on npm is
-skipped.
+`crates/flatcap` is the checker: a Rust binary on the [oxc](https://oxc.rs) parser that checks a whole workspace in
+one parallel pass, plus rules that find Rust name-resolution errors before a compile (`src/resolve*.rs`).
+`npm/flatcap` is its npm launcher, with the binaries in `npm/flatcap-darwin-arm64` and `npm/flatcap-linux-x64-gnu`.
+See [`npm/flatcap/README.md`](./npm/flatcap/README.md) for its configuration and rules.
 
-## flatcap-check (native checker)
-
-`crates/flatcap-check` is a Rust port of the plugin's rules; `npm/flatcap-check` is its npm launcher, with the binaries
-in `npm/flatcap-check-darwin-arm64` and `npm/flatcap-check-linux-x64-gnu`. It checks a whole workspace in one parallel
-pass instead of once per linted file, and adds rules of its own that find Rust name-resolution errors before a
-compile (`crates/flatcap-check/src/resolve*.rs`). See `npm/flatcap-check/README.md`. Editors lose inline Flatcap diagnostics when a
-repository uses it instead of the plugin; a language server is planned.
-
-- **Keeping it identical:** the plugin's test suite doubles as a differential test:
-  `cargo build --release && FLATCAP_CHECK_BINARY=$PWD/target/release/flatcap-check node --test tests/plugin.test.js`
-  (also run in CI). `node tests/differential/run.mjs --root <workspace> [--settings file.json] [--ignore glob]…` compares
-  the plugin under Oxlint with the binary over a whole checkout.
-- **Releasing:** bump the version in all three `npm/flatcap-check*/package.json` files (and the launcher's
-  `optionalDependencies`) in a commit on `main`, then `git push origin main:production`. The Release workflow builds
-  the binaries on macOS arm64 and Linux x64, publishes the platform packages and then the launcher with trusted
-  publishing, and tags `flatcap-check@<version>`.
-- **First release only:** npm can only trust a workflow for a package that exists, so run
-  `node scripts/bootstrap-flatcap-check-packages.mjs` once (logged in to npm) to publish 0.0.0 placeholders and register
-  the Release workflow as each package's trusted publisher.
+- **Testing:** `npm test` builds the release binary and runs the Rust tests and the rule suite in `tests/`, which
+  checks fixture workspaces with the binary (`FLATCAP_BINARY` selects another one).
+- **Releasing:** bump the version in `crates/flatcap/Cargo.toml` and all three `npm/flatcap*/package.json` files (and
+  the launcher's `optionalDependencies`) in a commit on `main`, then `npm run release`
+  (`git push origin main:production`). The Release workflow builds and tests the binaries on macOS arm64 and Linux
+  x64, publishes the platform packages and then the launcher with trusted publishing, and tags `flatcap@<version>`.
+- **New packages:** npm can only trust a workflow for a package that exists, so a new package needs
+  `node scripts/bootstrap-npm-packages.mjs` once (logged in to npm) to publish a 0.0.0 placeholder and register the
+  Release workflow as its trusted publisher.
+- **History:** the rules began as `eslint-plugin-flatcap`, an ESLint and Oxlint plugin, and were ported to Rust as
+  `flatcap-check`. Both packages are deprecated in favour of `flatcap`.
