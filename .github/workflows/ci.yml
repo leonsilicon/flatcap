@@ -22,5 +22,5 @@ jobs:
       - run: cargo test --locked --release -p flatcap
       - run: cargo build --locked --release -p flatcap
       # The rule suite, run against the release binary.
-      - run: node --test tests/
+      - run: node --test tests/check.test.js
       - run: npm pack ./npm/flatcap ./npm/flatcap-darwin-arm64 ./npm/flatcap-linux-x64-gnu --dry-run

@@ -74,7 +74,7 @@ jobs:
       - run: cargo test --locked --release -p flatcap
       - run: cargo build --locked --release -p flatcap --target ${{ matrix.target }}
       - name: Rule suite
-        run: node --test tests/
+        run: node --test tests/check.test.js
         env:
           FLATCAP_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/flatcap
       - uses: actions/upload-artifact@v4

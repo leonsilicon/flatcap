@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "cargo build --release",
-    "test": "cargo build --release && cargo test --release && node --test tests/",
+    "test": "cargo build --release && cargo test --release && node --test tests/check.test.js",
     "release": "git push origin main:production"
   }
 }
