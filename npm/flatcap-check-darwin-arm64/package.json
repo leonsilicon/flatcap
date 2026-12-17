@@ -1,6 +1,6 @@
 {
   "name": "flatcap-check-darwin-arm64",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "The flatcap-check binary for darwin (arm64)",
   "homepage": "https://github.com/leonsilicon/flatcap#readme",
   "bugs": "https://github.com/leonsilicon/flatcap/issues",

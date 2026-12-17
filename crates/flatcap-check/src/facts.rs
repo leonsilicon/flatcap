@@ -41,8 +41,20 @@ pub struct ExportNode {
     pub module_marker: bool,
 }
 
+/// A top-level export that only names a binding: `export { x }`, `export default x`,
+/// `export const y = x.z`, `export type Y = X`.
+#[derive(Debug, Clone)]
+pub struct NamedExport {
+    pub name: String,
+    pub start: u32,
+    pub end: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct Facts {
+    /// Each top-level import binding and its module specifier.
+    pub imported: Vec<(String, String)>,
+    pub named_exports: Vec<NamedExport>,
     pub program_start: u32,
     pub program_end: u32,
     pub specifiers: Vec<Spec>,
@@ -203,6 +215,85 @@ fn top_statement(statement: &Statement) -> TopStatement {
     }
 }
 
+/// The identifier a value expression only names: `x` or `x.y.z`.
+fn expression_root(expression: &Expression) -> Option<String> {
+    match expression {
+        Expression::Identifier(id) => Some(id.name.to_string()),
+        Expression::StaticMemberExpression(member) => expression_root(&member.object),
+        _ => None,
+    }
+}
+
+/// The identifier a type name only names: `X` or `X.Y`.
+fn type_name_root(name: &TSTypeName) -> Option<String> {
+    match name {
+        TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
+        TSTypeName::QualifiedName(qualified) => type_name_root(&qualified.left),
+        _ => None,
+    }
+}
+
+/// Import bindings and the exports that only name a binding, from the top-level statements.
+fn bindings(program: &Program) -> (Vec<(String, String)>, Vec<NamedExport>) {
+    let mut imported = Vec::new();
+    let mut named = Vec::new();
+    let mut push = |name: Option<String>, span: oxc_span::Span| {
+        if let Some(name) = name {
+            named.push(NamedExport {
+                name,
+                start: span.start,
+                end: span.end,
+            });
+        }
+    };
+    for statement in &program.body {
+        match statement {
+            Statement::ImportDeclaration(d) => {
+                for specifier in d.specifiers.iter().flatten() {
+                    imported.push((
+                        specifier.local().name.to_string(),
+                        d.source.value.to_string(),
+                    ));
+                }
+            }
+            Statement::ExportNamedDeclaration(d) if d.source.is_some() => {}
+            Statement::ExportNamedDeclaration(d) => match &d.declaration {
+                None => {
+                    for specifier in &d.specifiers {
+                        let name = match &specifier.local {
+                            ModuleExportName::IdentifierName(id) => Some(id.name.to_string()),
+                            ModuleExportName::IdentifierReference(id) => Some(id.name.to_string()),
+                            ModuleExportName::StringLiteral(_) => None,
+                        };
+                        push(name, specifier.span);
+                    }
+                }
+                Some(Declaration::TSTypeAliasDeclaration(alias)) => {
+                    if let TSType::TSTypeReference(reference) = &alias.type_annotation {
+                        if reference.type_arguments.is_none() {
+                            push(type_name_root(&reference.type_name), d.span);
+                        }
+                    }
+                }
+                Some(Declaration::VariableDeclaration(variables)) => {
+                    for declarator in &variables.declarations {
+                        push(declarator.init.as_ref().and_then(expression_root), d.span);
+                    }
+                }
+                Some(_) => {}
+            },
+            Statement::ExportDefaultDeclaration(d) => {
+                push(
+                    d.declaration.as_expression().and_then(expression_root),
+                    d.span,
+                );
+            }
+            _ => {}
+        }
+    }
+    (imported, named)
+}
+
 /// Parses `text` and collects its facts. `None` when the file does not parse.
 pub fn parse(path: &Path, text: &str) -> Option<Facts> {
     let source_type = SourceType::from_path(path).ok()?;
@@ -245,7 +336,10 @@ pub fn parse(path: &Path, text: &str) -> Option<Facts> {
         statements.iter().map(|s| s.start).min().unwrap_or(0)
     };
     let end = text.len() as u32;
+    let (imported, named_exports) = bindings(program);
     Some(Facts {
+        imported,
+        named_exports,
         program_start: start,
         program_end: end,
         specifiers: collector.specifiers,

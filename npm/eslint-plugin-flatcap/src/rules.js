@@ -230,6 +230,38 @@ function crossesPackage(env, file) {
   return false;
 }
 
+/**
+ * The other package `specifier` names, following `#` aliases, or null when it names a file of this
+ * package (or this package itself).
+ */
+function foreignSource(env, specifier, seen = new Set()) {
+  specifier = cleanSpecifier(specifier);
+  if (specifier.startsWith("#")) {
+    if (seen.has(specifier)) return null;
+    seen.add(specifier);
+    for (const target of mapEntry(env.owner.manifest?.imports, specifier).targets) {
+      if (target.startsWith("./")) continue;
+      const found = foreignSource(env, target, seen);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (relativeSpecifier(specifier) || path.isAbsolute(specifier) || specifier.startsWith("file:"))
+    return null;
+  return packageName(specifier) === env.owner.name ? null : specifier;
+}
+
+/** The identifier a value or type expression only names: `x`, `x.y.z`, `X`, `X.Y`. */
+function namedRoot(node) {
+  while (node) {
+    if (node.type === "Identifier") return node.name;
+    if (node.type === "MemberExpression" && !node.computed) node = node.object;
+    else if (node.type === "TSQualifiedName") node = node.left;
+    else return null;
+  }
+  return null;
+}
+
 export const rules = {
   "flat-package-files": rule(
     "Keep code beside its package.json, in tests, assets, or public export trees.",
@@ -557,6 +589,56 @@ export const rules = {
             messageId,
             data: { name },
           });
+      },
+    }),
+  ),
+  "no-cross-package-reexports": rule(
+    "Import names from the package that defines them; only npm wrappers re-export another package.",
+    {
+      reexportFrom:
+        "Do not re-export {{specifier}}: import from it where its names are used. Only npm wrappers re-export another package.",
+      reexportBinding:
+        "Do not re-export {{name}} from {{specifier}}: import it from there where it is used. Only npm wrappers re-export another package.",
+    },
+    (context) => ({
+      Program(node) {
+        const env = environment(context);
+        if (!active(env) || env.wrapper) return;
+        const imported = new Map();
+        for (const statement of node.body) {
+          if (statement.type !== "ImportDeclaration") continue;
+          for (const specifier of statement.specifiers)
+            imported.set(specifier.local.name, statement.source.value);
+        }
+        const check = (reported, name) => {
+          if (name === null || !imported.has(name)) return;
+          const specifier = foreignSource(env, imported.get(name));
+          if (specifier) report(context, reported, "reexportBinding", { name, specifier });
+        };
+        for (const statement of node.body) {
+          if (
+            ["ExportNamedDeclaration", "ExportAllDeclaration"].includes(statement.type) &&
+            statement.source
+          ) {
+            const specifier = foreignSource(env, statement.source.value);
+            if (specifier) report(context, statement, "reexportFrom", { specifier });
+          } else if (statement.type === "ExportNamedDeclaration" && !statement.declaration) {
+            for (const specifier of statement.specifiers)
+              if (specifier.local.type === "Identifier") check(specifier, specifier.local.name);
+          } else if (statement.type === "ExportNamedDeclaration") {
+            const declaration = statement.declaration;
+            if (
+              declaration.type === "TSTypeAliasDeclaration" &&
+              declaration.typeAnnotation.type === "TSTypeReference" &&
+              !declaration.typeAnnotation.typeArguments
+            )
+              check(statement, namedRoot(declaration.typeAnnotation.typeName));
+            else if (declaration.type === "VariableDeclaration")
+              for (const declarator of declaration.declarations)
+                check(statement, namedRoot(declarator.init));
+          } else if (statement.type === "ExportDefaultDeclaration")
+            check(statement, namedRoot(statement.declaration));
+        }
       },
     }),
   ),

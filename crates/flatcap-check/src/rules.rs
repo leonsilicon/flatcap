@@ -1,4 +1,4 @@
-//! The thirteen `flatcap/*` rules, ported from the plugin's `rules.js` with the same messages.
+//! The `flatcap/*` rules, ported from the plugin's `rules.js` with the same messages.
 
 use crate::facts::{Facts, Spec, StmtKind};
 use crate::json::{map_entry, Entry};
@@ -514,6 +514,79 @@ fn private_script_rules(env: &Env, facts: &Facts, r: &mut Reporter) {
     }
 }
 
+/// `foreignSource`: the other package `specifier` names, following `#` aliases, or `None` when it
+/// names a file of this package (or this package itself).
+fn foreign_source(env: &Env, specifier: &str, seen: &mut Vec<String>) -> Option<String> {
+    let owner = env.owner.as_ref()?;
+    let specifier = clean_specifier(specifier);
+    if specifier.starts_with('#') {
+        if seen.iter().any(|s| s == specifier) {
+            return None;
+        }
+        seen.push(specifier.to_string());
+        let imports = owner.manifest.as_ref().and_then(|m| m.get("imports"));
+        for target in map_entry(imports, specifier).targets {
+            if target.starts_with("./") {
+                continue;
+            }
+            if let Some(found) = foreign_source(env, &target, seen) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    if relative_specifier(specifier)
+        || Path::new(specifier).is_absolute()
+        || specifier.starts_with("file:")
+    {
+        return None;
+    }
+    (owner.name.as_deref() != Some(package_name(specifier).as_str())).then(|| specifier.to_string())
+}
+
+fn no_cross_package_reexports(env: &Env, facts: &Facts, r: &mut Reporter) {
+    if !env.active() || env.wrapper {
+        return;
+    }
+    for statement in &facts.statements {
+        let Some(source) = &statement.source else {
+            continue;
+        };
+        if let Some(specifier) = foreign_source(env, &source.value, &mut Vec::new()) {
+            r.report(
+                "no-cross-package-reexports",
+                "reexportFrom",
+                format!("Do not re-export {specifier}: import from it where its names are used. Only npm wrappers re-export another package."),
+                statement.start,
+                statement.end,
+            );
+        }
+    }
+    for export in &facts.named_exports {
+        // The plugin reads the last import of a name, as a Map keyed by local names does.
+        let Some((_, source)) = facts
+            .imported
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == export.name)
+        else {
+            continue;
+        };
+        if let Some(specifier) = foreign_source(env, source, &mut Vec::new()) {
+            r.report(
+                "no-cross-package-reexports",
+                "reexportBinding",
+                format!(
+                    "Do not re-export {} from {specifier}: import it from there where it is used. Only npm wrappers re-export another package.",
+                    export.name
+                ),
+                export.start,
+                export.end,
+            );
+        }
+    }
+}
+
 fn public_entrypoints(env: &Env, facts: &Facts, r: &mut Reporter) {
     if !env.active() {
         return;
@@ -696,6 +769,7 @@ pub fn check_file(env: &Env, facts: &Facts) -> Vec<Diagnostic> {
     package_manifest(env, facts, &mut reporter);
     specifier_rules(env, facts, &mut reporter);
     private_script_rules(env, facts, &mut reporter);
+    no_cross_package_reexports(env, facts, &mut reporter);
     public_entrypoints(env, facts, &mut reporter);
     generated_files(env, facts, &mut reporter);
     reporter.out
