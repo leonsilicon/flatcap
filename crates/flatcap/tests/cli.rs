@@ -239,3 +239,122 @@ fn workspace_checks_run_without_a_code_file_at_the_root() {
         "{rules:?}"
     );
 }
+
+#[test]
+fn custom_rust_entry_paths_and_rust_entry_path_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "package.json",
+        r#"{"private":true,"type":"module","workspaces":["packages/**"]}"#,
+    );
+    write(
+        root,
+        "Cargo.toml",
+        r#"[workspace]
+members = [
+  "packages/org/example/root-lib",
+  "packages/org/example/custom-dir",
+  "packages/org/example/bin-only"
+]
+
+[workspace.dependencies.org-example-root-lib]
+path = "packages/org/example/root-lib"
+
+[workspace.dependencies.org-example-custom-dir]
+path = "packages/org/example/custom-dir"
+
+[workspace.dependencies.org-example-bin-only]
+path = "packages/org/example/bin-only"
+"#,
+    );
+
+    // 1. [lib] path = "+.rs" at package root
+    write(
+        root,
+        "packages/org/example/root-lib/package.json",
+        r#"{"name":"@-/org.example.root-lib","type":"module"}"#,
+    );
+    write(
+        root,
+        "packages/org/example/root-lib/README.md",
+        "# @-/org.example.root-lib\n",
+    );
+    write(
+        root,
+        "packages/org/example/root-lib/Cargo.toml",
+        "[package]\nname = \"org-example-root-lib\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"+.rs\"\n",
+    );
+    write(
+        root,
+        "packages/org/example/root-lib/+.rs",
+        "mod helper;\npub fn ok() { helper::go(); }\n",
+    );
+    write(
+        root,
+        "packages/org/example/root-lib/helper.rs",
+        "pub fn go() {}\n",
+    );
+
+    // 2. [lib] path = "rust/entry.rs" in custom subdir
+    write(
+        root,
+        "packages/org/example/custom-dir/package.json",
+        r#"{"name":"@-/org.example.custom-dir","type":"module"}"#,
+    );
+    write(
+        root,
+        "packages/org/example/custom-dir/README.md",
+        "# @-/org.example.custom-dir\n",
+    );
+    write(
+        root,
+        "packages/org/example/custom-dir/Cargo.toml",
+        "[package]\nname = \"org-example-custom-dir\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"rust/entry.rs\"\n",
+    );
+    write(
+        root,
+        "packages/org/example/custom-dir/rust/entry.rs",
+        "pub fn ok() {}\n",
+    );
+
+    // 3. Bin-only crate with [[bin]] path = "_tool.rs" at package root
+    write(
+        root,
+        "packages/org/example/bin-only/package.json",
+        r#"{"name":"@-/org.example.bin-only","type":"module"}"#,
+    );
+    write(
+        root,
+        "packages/org/example/bin-only/README.md",
+        "# @-/org.example.bin-only\n",
+    );
+    write(
+        root,
+        "packages/org/example/bin-only/Cargo.toml",
+        "[package]\nname = \"org-example-bin-only\"\nversion = \"0.1.0\"\n\n[[bin]]\nname = \"tool\"\npath = \"_tool.rs\"\n",
+    );
+    write(
+        root,
+        "packages/org/example/bin-only/_tool.rs",
+        "fn main() {}\n",
+    );
+
+    // Without rustEntryPath, all three layouts pass cleanly.
+    let (code, findings) = run(root, &[]);
+    assert_eq!((code, findings), (0, serde_json::json!([])));
+
+    // With rustEntryPath: "+.rs", root-lib and bin-only pass, while custom-dir fails.
+    let (code, findings) = run(root, &["--settings", r#"{"rustEntryPath":"+.rs"}"#]);
+    assert_eq!(code, 1);
+    let msgs: Vec<(&str, &str)> = findings
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["file"].as_str().unwrap(), f["message"].as_str().unwrap()))
+        .collect();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(msgs[0].0.ends_with("packages/org/example/custom-dir/package.json"));
+    assert!(msgs[0].1.contains("[lib] path must be \"+.rs\""), "{msgs:?}");
+}

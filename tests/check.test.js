@@ -1261,3 +1261,282 @@ test("component-packages roots and folder names are settings", async () => {
     ["componentGroupPackage"],
   );
 });
+
+test("custom [lib].path at crate root (+ .rs) works without rustEntryPath", async () => {
+  const repo = layoutRoot("rust-custom-root-lib", {
+    "packages/org/example/mixed/package.json": JSON.stringify({
+      name: "@-/org.example.mixed",
+      type: "module",
+      imports: { "#impl": "./impl.ts" },
+      exports: { ".": "./+.ts" },
+    }),
+    "packages/org/example/mixed/README.md": "# @-/org.example.mixed\n",
+    "packages/org/example/mixed/+.ts": 'export { value } from "#impl";\n',
+    "packages/org/example/mixed/impl.ts": "export const value = 1;\n",
+    "packages/org/example/mixed/Cargo.toml": `[package]
+name = "org-example-mixed"
+version = "0.1.0"
+
+[lib]
+path = "+.rs"
+
+[[test]]
+name = "integration"
+path = "__tests__/integration.rs"
+`,
+    "packages/org/example/mixed/+.rs": "mod helper;\npub fn ok() { helper::go(); }\n",
+    "packages/org/example/mixed/helper.rs": "pub fn go() {}\n",
+    "packages/org/example/mixed/__tests__/integration.rs": "fn main() {}\n",
+    "packages/org/example/mixed/generated/bindings.rs": "// generated\n",
+    "packages/org/example/mixed/android/bridge.rs": "// android\n",
+    "packages/org/example/mixed/@assets/sample.rs": "// asset\n",
+    // Child package directory containing its own Rust files must be ignored by parent's flatness check.
+    "packages/org/example/mixed/child/package.json": JSON.stringify({
+      name: "@-/org.example.mixed.child",
+      type: "module",
+    }),
+    "packages/org/example/mixed/child/README.md": "# @-/org.example.mixed.child\n",
+    "packages/org/example/mixed/child/Cargo.toml": `[package]
+name = "org-example-mixed-child"
+version = "0.1.0"
+
+[lib]
+path = "+.rs"
+`,
+    "packages/org/example/mixed/child/+.rs": "pub fn child() {}\n",
+    "Cargo.toml": `[workspace]
+members = [
+  "packages/org/example/mixed",
+  "packages/org/example/mixed/child"
+]
+
+[workspace.dependencies.org-example-mixed]
+path = "packages/org/example/mixed"
+
+[workspace.dependencies.org-example-mixed-child]
+path = "packages/org/example/mixed/child"
+`,
+  });
+  assert.deepEqual(await repo.messages("package-manifest"), []);
+});
+
+test("custom [lib].path in a subdirectory works without rustEntryPath", async () => {
+  const repo = layoutRoot("rust-custom-subdir-lib", {
+    "packages/org/example/custom/package.json": JSON.stringify({
+      name: "@-/org.example.custom",
+      type: "module",
+    }),
+    "packages/org/example/custom/README.md": "# @-/org.example.custom\n",
+    "packages/org/example/custom/Cargo.toml": `[package]
+name = "org-example-custom"
+version = "0.1.0"
+
+[lib]
+path = "rust/entry.rs"
+`,
+    "packages/org/example/custom/rust/entry.rs": "mod helper;\n",
+    "packages/org/example/custom/rust/helper.rs": "pub fn go() {}\n",
+    "Cargo.toml": `[workspace]
+members = ["packages/org/example/custom"]
+
+[workspace.dependencies.org-example-custom]
+path = "packages/org/example/custom"
+`,
+  });
+  assert.deepEqual(await repo.messages("package-manifest"), []);
+
+  // Nested subfolder inside rust/ is rejected unless allowRustSrcSubfolders lists it.
+  write(repo.file("packages/org/example/custom/rust/nested/sub.rs"), "pub fn x() {}\n");
+  const badText = texts(await repo.messages("package-manifest")).join("\n");
+  assert.match(badText, /rust rust\/ must be flat; remove subdirectory rust\/nested/);
+
+  const allowed = await lint("package-manifest", "", repo.config, {
+    rootDir: repo.dir,
+    allowRustSrcSubfolders: ["org/example/custom"],
+  });
+  assert.deepEqual(allowed, []);
+});
+
+test("bin-only crate with [[bin]] path at crate root works without rustEntryPath", async () => {
+  const repo = layoutRoot("rust-bin-only-root", {
+    "packages/org/example/tool/package.json": JSON.stringify({
+      name: "@-/org.example.tool",
+      type: "module",
+    }),
+    "packages/org/example/tool/README.md": "# @-/org.example.tool\n",
+    "packages/org/example/tool/Cargo.toml": `[package]
+name = "org-example-tool"
+version = "0.1.0"
+
+[[bin]]
+name = "tool"
+path = "_tool.rs"
+`,
+    "packages/org/example/tool/_tool.rs": "mod helper;\nfn main() { helper::run(); }\n",
+    "packages/org/example/tool/helper.rs": "pub fn run() {}\n",
+    "Cargo.toml": `[workspace]
+members = ["packages/org/example/tool"]
+
+[workspace.dependencies.org-example-tool]
+path = "packages/org/example/tool"
+`,
+  });
+  assert.deepEqual(await repo.messages("package-manifest"), []);
+});
+
+test("stray src/ and nested .rs subfolders are rejected for crate-root [lib] path", async () => {
+  const repo = layoutRoot("rust-root-violations", {
+    "packages/org/example/bad-root/package.json": JSON.stringify({
+      name: "@-/org.example.bad-root",
+      type: "module",
+    }),
+    "packages/org/example/bad-root/README.md": "# @-/org.example.bad-root\n",
+    "packages/org/example/bad-root/Cargo.toml": `[package]
+name = "org-example-bad-root"
+version = "0.1.0"
+
+[lib]
+path = "+.rs"
+`,
+    "packages/org/example/bad-root/+.rs": "pub fn ok() {}\n",
+    "packages/org/example/bad-root/src/old.rs": "pub fn old() {}\n",
+    "packages/org/example/bad-root/submod/inner.rs": "pub fn inner() {}\n",
+    "Cargo.toml": `[workspace]
+members = ["packages/org/example/bad-root"]
+
+[workspace.dependencies.org-example-bad-root]
+path = "packages/org/example/bad-root"
+`,
+  });
+  const text = texts(await repo.messages("package-manifest")).join("\n");
+  assert.match(text, /remove src\/; Rust sources live at the package root/);
+  assert.match(text, /rust sources must be flat; remove subdirectory submod/);
+
+  // Listing in allowRustSrcSubfolders suppresses the nested subfolder error (stray src/ still reported).
+  const allowedText = texts(
+    await lint("package-manifest", "", repo.config, {
+      rootDir: repo.dir,
+      allowRustSrcSubfolders: ["org/example/bad-root"],
+    }),
+  ).join("\n");
+  assert.match(allowedText, /remove src\/; Rust sources live at the package root/);
+  assert.ok(!allowedText.includes("remove subdirectory submod"), allowedText);
+
+  // Once the nested subfolder is gone, allowRustSrcSubfolders must be cleaned up.
+  fs.rmSync(repo.file("packages/org/example/bad-root/submod"), { recursive: true, force: true });
+  fs.rmSync(repo.file("packages/org/example/bad-root/src"), { recursive: true, force: true });
+  const staleAllow = texts(
+    await lint("package-manifest", "", repo.config, {
+      rootDir: repo.dir,
+      allowRustSrcSubfolders: ["org/example/bad-root"],
+    }),
+  ).join("\n");
+  assert.match(
+    staleAllow,
+    /remove org\/example\/bad-root from allowRustSrcSubfolders; rust sources are already flat/,
+  );
+});
+
+test("rustEntryPath enforces [lib] path and bin-only target directory", async () => {
+  const repo = layoutRoot(
+    "rust-entry-path-enforced",
+    {
+      "packages/org/example/good-plus/package.json": JSON.stringify({
+        name: "@-/org.example.good-plus",
+        type: "module",
+      }),
+      "packages/org/example/good-plus/README.md": "# @-/org.example.good-plus\n",
+      "packages/org/example/good-plus/Cargo.toml": `[package]
+name = "org-example-good-plus"
+version = "0.1.0"
+
+[lib]
+path = "+.rs"
+`,
+      "packages/org/example/good-plus/+.rs": "pub fn ok() {}\n",
+
+      "packages/org/example/legacy-src/package.json": JSON.stringify({
+        name: "@-/org.example.legacy-src",
+        type: "module",
+      }),
+      "packages/org/example/legacy-src/README.md": "# @-/org.example.legacy-src\n",
+      "packages/org/example/legacy-src/Cargo.toml": `[package]
+name = "org-example-legacy-src"
+version = "0.1.0"
+`,
+      "packages/org/example/legacy-src/src/lib.rs": "pub fn legacy() {}\n",
+
+      "packages/org/example/bin-root/package.json": JSON.stringify({
+        name: "@-/org.example.bin-root",
+        type: "module",
+      }),
+      "packages/org/example/bin-root/README.md": "# @-/org.example.bin-root\n",
+      "packages/org/example/bin-root/Cargo.toml": `[package]
+name = "org-example-bin-root"
+version = "0.1.0"
+
+[[bin]]
+name = "tool"
+path = "_tool.rs"
+`,
+      "packages/org/example/bin-root/_tool.rs": "fn main() {}\n",
+
+      "packages/org/example/bin-src/package.json": JSON.stringify({
+        name: "@-/org.example.bin-src",
+        type: "module",
+      }),
+      "packages/org/example/bin-src/README.md": "# @-/org.example.bin-src\n",
+      "packages/org/example/bin-src/Cargo.toml": `[package]
+name = "org-example-bin-src"
+version = "0.1.0"
+
+[[bin]]
+name = "tool"
+path = "src/main.rs"
+`,
+      "packages/org/example/bin-src/src/main.rs": "fn main() {}\n",
+
+      "Cargo.toml": `[workspace]
+members = [
+  "packages/org/example/good-plus",
+  "packages/org/example/legacy-src",
+  "packages/org/example/bin-root",
+  "packages/org/example/bin-src"
+]
+
+[workspace.dependencies.org-example-good-plus]
+path = "packages/org/example/good-plus"
+
+[workspace.dependencies.org-example-legacy-src]
+path = "packages/org/example/legacy-src"
+
+[workspace.dependencies.org-example-bin-root]
+path = "packages/org/example/bin-root"
+
+[workspace.dependencies.org-example-bin-src]
+path = "packages/org/example/bin-src"
+`,
+    },
+    { rustEntryPath: "+.rs" },
+  );
+
+  const messages = await repo.messages("package-manifest");
+  const text = texts(messages).join("\n");
+  assert.ok(!text.includes("good-plus"), text);
+  assert.ok(!text.includes("bin-root"), text);
+  assert.match(text, /legacy-src\/Cargo\.toml: \[lib\] path must be "\+\.rs"/);
+  assert.match(text, /bin-src\/Cargo\.toml: \[\[bin\]\] path must be at the package root/);
+  assert.match(text, /remove src\/; Rust sources live at the package root/);
+
+  // Reversing rustEntryPath to "src/lib.rs" accepts legacy-src and bin-src, rejects good-plus and bin-root.
+  const srcOnly = texts(
+    await lint("package-manifest", "", repo.config, {
+      rootDir: repo.dir,
+      rustEntryPath: "src/lib.rs",
+    }),
+  ).join("\n");
+  assert.ok(!srcOnly.includes("legacy-src"), srcOnly);
+  assert.ok(!srcOnly.includes("bin-src"), srcOnly);
+  assert.match(srcOnly, /good-plus\/Cargo\.toml: \[lib\] path must be "src\/lib\.rs"/);
+  assert.match(srcOnly, /bin-root\/Cargo\.toml: \[\[bin\]\] path must be under "src\/"/);
+});

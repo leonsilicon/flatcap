@@ -11,6 +11,7 @@ pub struct Settings {
     pub allow_source_directory: Option<bool>,
     pub crate_owner_prefix: Option<String>,
     pub crate_name_separator: Option<String>,
+    pub rust_entry_path: Option<String>,
     pub allow_rust_src_subfolders: Vec<String>,
     pub component_roots: Option<Vec<String>>,
     pub component_folders: Option<Vec<String>>,

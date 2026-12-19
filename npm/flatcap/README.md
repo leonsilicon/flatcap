@@ -39,7 +39,8 @@ Run it from a task, a Git hook or CI; in a Vite+ workspace, add it to the task t
 | `allowSourceDirectory`   | `false`                       | Allow a `src/` folder of TypeScript in packages without a `Cargo.toml` (framework layouts). |
 | `crateOwnerPrefix`       | none                          | A path prefix left out of Cargo `[package]` names, e.g. `"org/example"`.                 |
 | `crateNameSeparator`     | `"-"`                         | `"-"` or `"_"` between path segments in Cargo crate names.                               |
-| `allowRustSrcSubfolders` | `[]`                          | Package paths whose `src/` may still have subfolders, while migrating.                   |
+| `rustEntryPath`          | none                          | Enforce a specific Cargo `[lib]` entry path (e.g. `"+.rs"` or `"src/lib.rs"`), and matching `[[bin]]` directory for bin-only crates. |
+| `allowRustSrcSubfolders` | `[]`                          | Package paths whose Rust source directory may still have subfolders, while migrating.    |
 | `componentRoots`         | `[packagesDir]`               | Trees where `components/` folders group packages, e.g. `["apps", "packages", "www"]`.    |
 | `componentFolders`       | `["components", "_components"]` | Names of those grouping folders.                                                       |
 | `allowUnpackagedPaths`   | `[]`                          | Paths, relative to `rootDir`, that may hold files outside any package, while migrating.  |
@@ -122,16 +123,22 @@ every dash-prefixed file to open with a comment that says it is generated (`// G
 
 ### Rust packages
 
-A Flatcap package may pair `package.json` with `Cargo.toml`. Rust sources live in a **flat** `src/` directory
-(`lib.rs`, `grab.rs`, …). `build.rs` sits beside `Cargo.toml`. Integration tests and benches live in `__tests__/` and
-are declared with `[[test]]` / `[[bench]]` and `path`. Packages do not use `tests/`, `benches/`, `examples/` or
-`crates/` directories. `package-manifest` checks:
+A Flatcap package may pair `package.json` with `Cargo.toml`. By default, Rust sources live in a **flat** `src/`
+directory (`lib.rs`, `grab.rs`, …). Alternative layouts declared via `[lib].path` (e.g. `[lib] path = "+.rs"` at the
+package root or `[lib] path = "rust/entry.rs"` in a custom flat directory) and `[[bin]].path` for bin-only crates are
+always supported; when sources live at the package root, sibling `.rs` files must remain flat (no nested `.rs`
+subfolders unless listed in `allowRustSrcSubfolders`, and no stray `src/`). `build.rs` sits beside `Cargo.toml`.
+Integration tests and benches live in `__tests__/` and are declared with `[[test]]` / `[[bench]]` and `path`. Packages
+do not use `tests/`, `benches/`, `examples/` or `crates/` directories. `package-manifest` checks:
 
 - **Home:** `[package]` `Cargo.toml` files under `packagesDir` sit beside `package.json`.
 - **Name:** `[package].name` is the package path under `packagesDir`, minus `crateOwnerPrefix`, with path segments
   joined by `crateNameSeparator`. Library-name collisions after normalising `-` and `_` are errors, and custom
   `[lib] name` overrides are rejected.
-- **`src/`:** only in packages with `Cargo.toml`, and flat unless the package path is in `allowRustSrcSubfolders`.
+- **Layout & entry path:** conventional `src/` (only in packages with `Cargo.toml`), custom `[lib].path` / `[[bin]].path`
+  subdirectories, or package-root `.rs` files must be flat unless the package path is in `allowRustSrcSubfolders`.
+  When `rustEntryPath` is set (e.g. `"+.rs"` or `"src/lib.rs"`), every library crate must use that `[lib].path` and
+  bin-only crates must place their `[[bin]]` targets in its parent directory.
 - **Workspace:** the root `Cargo.toml` lists every Rust package in `[workspace].members`, and each has a
   `[workspace.dependencies]` entry whose `path` lies under `packagesDir` with the expected crate name. Root entries
   without a `path`, or outside `packagesDir`, form the shared version catalog. Member manifests use

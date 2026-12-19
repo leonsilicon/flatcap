@@ -1408,3 +1408,65 @@ mod what_a_build_compiles {
         assert_eq!(code, 2);
     }
 }
+
+mod custom_entry_paths {
+    use super::*;
+
+    #[test]
+    fn root_plus_rs_resolves_siblings_path_attrs_and_reports_errors() {
+        let fixture = Fixture::new();
+        fs::remove_file(fixture.dir.path().join("app/src/lib.rs")).unwrap();
+        fixture.manifest(
+            r#"
+[lib]
+path = "+.rs"
+
+[[bin]]
+name = "cli"
+path = "_cli.rs"
+"#,
+        );
+        fixture.write(
+            "app/+.rs",
+            r#"mod foo;
+#[path = "__tests__/unit.rs"]
+mod unit_tests;
+pub fn present() {}
+"#,
+        );
+        fixture.write("app/foo.rs", "pub fn ok() { crate::present(); }\n");
+        fixture.write("app/__tests__/unit.rs", "pub fn check() {}\n");
+        fixture.write(
+            "app/_cli.rs",
+            "mod cli_helper;\nfn main() { cli_helper::run(); app::present(); }\n",
+        );
+        fixture.write("app/cli_helper.rs", "pub fn run() {}\n");
+        fixture.reports(&[]);
+
+        // Missing sibling module, unresolved crate path, and undeclared external crate in +.rs and _cli.rs.
+        fixture.write(
+            "app/+.rs",
+            r#"mod foo;
+mod gone;
+#[path = "__tests__/unit.rs"]
+mod unit_tests;
+pub fn present() {}
+pub fn broken() {
+    crate::missing();
+    let _ = serde::Serialize;
+}
+"#,
+        );
+        fixture.write(
+            "app/_cli.rs",
+            "mod missing_cli_mod;\nfn main() { let _ = log::info; }\n",
+        );
+        fixture.reports(&[
+            "app/+.rs:2 no-missing-rust-modules missingModuleFile",
+            "app/+.rs:7 no-unresolved-rust-paths unresolvedCratePath",
+            "app/+.rs:8 no-undeclared-rust-crates undeclaredCrate",
+            "app/_cli.rs:1 no-missing-rust-modules missingModuleFile",
+            "app/_cli.rs:2 no-undeclared-rust-crates undeclaredCrate",
+        ]);
+    }
+}

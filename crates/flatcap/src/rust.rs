@@ -316,31 +316,352 @@ fn declared_test_bench_paths(cargo: &Table) -> Vec<String> {
     paths
 }
 
-fn scan_src_rust(dir: &Path, path_key: &str, allow_subfolders: bool, problems: &mut Vec<String>) {
-    let src = dir.join("src");
-    if !exists(&src) {
-        problems.push("rust package must have a flat src/ directory".to_string());
-        return;
+const ROOT_RUST_SKIP_DIRS: [&str; 13] = [
+    "node_modules",
+    "dist",
+    "build",
+    "coverage",
+    "target",
+    "__tests__",
+    "generated",
+    "android",
+    "ios",
+    "apple",
+    "+",
+    "components",
+    "_components",
+];
+
+fn parent_dir(normalized_rel: &str) -> &str {
+    match normalized_rel.rfind('/') {
+        Some(idx) => &normalized_rel[..idx],
+        None => "",
+    }
+}
+
+fn declared_lib_path(cargo: &Table) -> Option<String> {
+    cargo
+        .get("lib")
+        .and_then(Value::as_table)
+        .and_then(|t| t.get("path"))
+        .and_then(Value::as_str)
+        .map(normalize_manifest_path)
+}
+
+fn declared_bin_tables(cargo: &Table) -> Vec<&Table> {
+    match cargo.get("bin") {
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_table).collect(),
+        Some(Value::Table(t)) => vec![t],
+        _ => Vec::new(),
+    }
+}
+
+fn declared_bin_paths(cargo: &Table) -> Vec<String> {
+    declared_bin_tables(cargo)
+        .into_iter()
+        .filter_map(|t| t.get("path").and_then(Value::as_str))
+        .map(normalize_manifest_path)
+        .collect()
+}
+
+fn has_declared_target_under_src(cargo: &Table) -> bool {
+    let is_under_src = |p: &str| p == "src" || p.starts_with("src/");
+    if declared_bin_paths(cargo).iter().any(|p| is_under_src(p)) {
+        return true;
+    }
+    if declared_test_bench_paths(cargo)
+        .iter()
+        .map(|p| normalize_manifest_path(p))
+        .any(|p| is_under_src(&p))
+    {
+        return true;
+    }
+    if let Some(examples) = cargo.get("example") {
+        let list: Vec<&Value> = match examples {
+            Value::Array(items) => items.iter().collect(),
+            other => vec![other],
+        };
+        for entry in list {
+            if let Some(p) = entry
+                .as_table()
+                .and_then(|t| t.get("path"))
+                .and_then(Value::as_str)
+            {
+                if is_under_src(&normalize_manifest_path(p)) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(build) = cargo
+        .get("package")
+        .and_then(Value::as_table)
+        .and_then(|p| p.get("build"))
+        .and_then(Value::as_str)
+    {
+        if is_under_src(&normalize_manifest_path(build)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_root_rust_skipped_dir(name: &str) -> bool {
+    ROOT_RUST_SKIP_DIRS.contains(&name) || name.starts_with('.') || name.starts_with('@')
+}
+
+fn dir_contains_rs_files(dir: &Path) -> bool {
+    for (name, file_type) in read_dir_sorted(dir) {
+        if file_type.is_dir() {
+            if is_root_rust_skipped_dir(&name) {
+                continue;
+            }
+            let child = dir.join(&name);
+            if exists(&child.join("package.json")) || exists(&child.join("Cargo.toml")) {
+                continue;
+            }
+            if dir_contains_rs_files(&child) {
+                return true;
+            }
+        } else if name.ends_with(".rs") {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_flat_rust_dir(
+    dir: &Path,
+    source_dir: &str,
+    allow_subfolders: bool,
+    problems: &mut Vec<String>,
+) -> Option<bool> {
+    let target_dir = dir.join(source_dir);
+    if !exists(&target_dir) {
+        problems.push(format!(
+            "rust package must have a flat {source_dir}/ directory"
+        ));
+        return None;
     }
     let mut flat = true;
-    for (name, file_type) in read_dir_sorted(&src) {
+    for (name, file_type) in read_dir_sorted(&target_dir) {
         if file_type.is_dir() {
             flat = false;
             if !allow_subfolders {
                 problems.push(format!(
-                    "rust src/ must be flat; remove subdirectory src/{name}"
+                    "rust {source_dir}/ must be flat; remove subdirectory {source_dir}/{name}"
                 ));
             }
         } else if !name.ends_with(".rs") && name != ".gitkeep" {
             problems.push(format!(
-                "rust src/ may only contain .rs files; remove src/{name}"
+                "rust {source_dir}/ may only contain .rs files; remove {source_dir}/{name}"
             ));
         }
     }
-    if allow_subfolders && flat {
-        problems.push(format!(
-            "remove {path_key} from allowRustSrcSubfolders; src/ is already flat"
-        ));
+    Some(flat)
+}
+
+fn scan_root_rust_dir(
+    dir: &Path,
+    cargo: &Table,
+    allow_subfolders: bool,
+    problems: &mut Vec<String>,
+) -> bool {
+    if exists(&dir.join("src")) && !has_declared_target_under_src(cargo) {
+        problems.push("remove src/; Rust sources live at the package root".to_string());
+    }
+    let mut flat = true;
+    for (name, file_type) in read_dir_sorted(dir) {
+        if !file_type.is_dir() || name == "src" || is_root_rust_skipped_dir(&name) {
+            continue;
+        }
+        let child = dir.join(&name);
+        if exists(&child.join("package.json")) || exists(&child.join("Cargo.toml")) {
+            continue;
+        }
+        if dir_contains_rs_files(&child) {
+            flat = false;
+            if !allow_subfolders {
+                problems.push(format!(
+                    "rust sources must be flat; remove subdirectory {name}"
+                ));
+            }
+        }
+    }
+    flat
+}
+
+fn scan_src_rust(
+    dir: &Path,
+    cargo: &Table,
+    cargo_rel: &str,
+    path_key: &str,
+    allow_subfolders: bool,
+    problems: &mut Vec<String>,
+) {
+    let bin_tables = declared_bin_tables(cargo);
+    let bin_paths = declared_bin_paths(cargo);
+
+    if let Some(lib_path) = declared_lib_path(cargo) {
+        if !is_file(&dir.join(&lib_path)) {
+            problems.push(format!(
+                "{cargo_rel}: declared [lib] path does not exist: {lib_path}"
+            ));
+        }
+        let source_dir = parent_dir(&lib_path);
+        if source_dir.is_empty() {
+            let flat = scan_root_rust_dir(dir, cargo, allow_subfolders, problems);
+            if allow_subfolders && flat {
+                problems.push(format!(
+                    "remove {path_key} from allowRustSrcSubfolders; rust sources are already flat"
+                ));
+            }
+        } else if let Some(flat) = scan_flat_rust_dir(dir, source_dir, allow_subfolders, problems) {
+            if allow_subfolders && flat {
+                problems.push(format!(
+                    "remove {path_key} from allowRustSrcSubfolders; {source_dir}/ is already flat"
+                ));
+            }
+        }
+        for bin_path in &bin_paths {
+            if !is_file(&dir.join(bin_path)) {
+                problems.push(format!(
+                    "{cargo_rel}: declared [[bin]] path does not exist: {bin_path}"
+                ));
+            }
+        }
+        return;
+    }
+
+    let has_lib_table = cargo.get("lib").is_some_and(Value::is_table);
+    let custom_bin_only = !has_lib_table
+        && !bin_tables.is_empty()
+        && bin_tables.len() == bin_paths.len()
+        && bin_paths
+            .iter()
+            .all(|p| p != "src" && !p.starts_with("src/"))
+        && !is_file(&dir.join("src/lib.rs"))
+        && !is_file(&dir.join("src/main.rs"))
+        && !exists(&dir.join("src/bin"));
+
+    if custom_bin_only {
+        let mut source_dirs: Vec<&str> = Vec::new();
+        for bin_path in &bin_paths {
+            if !is_file(&dir.join(bin_path)) {
+                problems.push(format!(
+                    "{cargo_rel}: declared [[bin]] path does not exist: {bin_path}"
+                ));
+            }
+            let parent = parent_dir(bin_path);
+            if !source_dirs.contains(&parent) {
+                source_dirs.push(parent);
+            }
+        }
+        let mut any_checked = false;
+        let mut all_flat = true;
+        for source_dir in &source_dirs {
+            if source_dir.is_empty() {
+                any_checked = true;
+                if !scan_root_rust_dir(dir, cargo, allow_subfolders, problems) {
+                    all_flat = false;
+                }
+            } else if let Some(flat) =
+                scan_flat_rust_dir(dir, source_dir, allow_subfolders, problems)
+            {
+                any_checked = true;
+                if !flat {
+                    all_flat = false;
+                }
+            }
+        }
+        if allow_subfolders && any_checked && all_flat {
+            let label = if source_dirs.len() == 1 && !source_dirs[0].is_empty() {
+                format!("{}/", source_dirs[0])
+            } else {
+                "rust sources".to_string()
+            };
+            let verb = if label == "rust sources" { "are" } else { "is" };
+            problems.push(format!(
+                "remove {path_key} from allowRustSrcSubfolders; {label} {verb} already flat"
+            ));
+        }
+        return;
+    }
+
+    if let Some(flat) = scan_flat_rust_dir(dir, "src", allow_subfolders, problems) {
+        if allow_subfolders && flat {
+            problems.push(format!(
+                "remove {path_key} from allowRustSrcSubfolders; src/ is already flat"
+            ));
+        }
+    }
+    for bin_path in &bin_paths {
+        if !is_file(&dir.join(bin_path)) {
+            problems.push(format!(
+                "{cargo_rel}: declared [[bin]] path does not exist: {bin_path}"
+            ));
+        }
+    }
+}
+
+fn check_rust_entry_path(
+    env: &Env,
+    dir: &Path,
+    cargo: &Table,
+    cargo_rel: &str,
+    problems: &mut Vec<String>,
+) {
+    let Some(raw_expected) = env.settings.rust_entry_path.as_deref() else {
+        return;
+    };
+    let expected = normalize_manifest_path(raw_expected);
+    if expected.is_empty() {
+        return;
+    }
+    let has_lib_table = cargo.get("lib").is_some_and(Value::is_table);
+    let bin_tables = declared_bin_tables(cargo);
+    let has_lib_target = has_lib_table
+        || bin_tables.is_empty()
+        || is_file(&dir.join("src/lib.rs"))
+        || is_file(&dir.join(&expected));
+    if has_lib_target {
+        let effective = declared_lib_path(cargo).unwrap_or_else(|| "src/lib.rs".to_string());
+        if effective != expected {
+            problems.push(format!("{cargo_rel}: [lib] path must be \"{expected}\""));
+        }
+    } else {
+        let expected_dir = parent_dir(&expected);
+        for bin in &bin_tables {
+            let bin_path = bin
+                .get("path")
+                .and_then(Value::as_str)
+                .map(normalize_manifest_path);
+            if expected_dir.is_empty() {
+                if bin_path
+                    .as_deref()
+                    .is_none_or(|p| !parent_dir(p).is_empty())
+                {
+                    problems.push(format!(
+                        "{cargo_rel}: [[bin]] path must be at the package root (matching rustEntryPath \"{expected}\")"
+                    ));
+                }
+            } else {
+                let effective_dir = bin_path.as_deref().map(parent_dir).unwrap_or("src");
+                if effective_dir != expected_dir {
+                    problems.push(format!(
+                        "{cargo_rel}: [[bin]] path must be under \"{expected_dir}/\" (matching rustEntryPath \"{expected}\")"
+                    ));
+                }
+            }
+        }
+        if expected_dir.is_empty()
+            && exists(&dir.join("src"))
+            && !problems
+                .iter()
+                .any(|p| p.contains("remove src/; Rust sources live at the package root"))
+        {
+            problems.push("remove src/; Rust sources live at the package root".to_string());
+        }
     }
 }
 
@@ -418,7 +739,15 @@ pub fn rust_package_problems(
     }
 
     let allow_subfolders = env.settings.allow_rust_src_subfolders.contains(&path_key);
-    scan_src_rust(&info.dir, &path_key, allow_subfolders, &mut problems);
+    scan_src_rust(
+        &info.dir,
+        &cargo,
+        &cargo_rel,
+        &path_key,
+        allow_subfolders,
+        &mut problems,
+    );
+    check_rust_entry_path(env, &info.dir, &cargo, &cargo_rel, &mut problems);
 
     let build_rs = info.dir.join("build.rs");
     if exists(&build_rs) && !is_file(&build_rs) {
