@@ -1,6 +1,6 @@
 {
   "name": "flatcap",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "The Flatcap monorepo layout of reverse-DNS packages, checked natively in one parallel pass",
   "keywords": ["architecture", "flatcap", "monorepo", "lint", "oxc"],
   "homepage": "https://github.com/leonsilicon/flatcap#readme",
@@ -24,7 +24,7 @@
     "node": ">=20.19.0"
   },
   "optionalDependencies": {
-    "flatcap-darwin-arm64": "0.5.0",
-    "flatcap-linux-x64-gnu": "0.5.0"
+    "flatcap-darwin-arm64": "0.6.0",
+    "flatcap-linux-x64-gnu": "0.6.0"
   }
 }
