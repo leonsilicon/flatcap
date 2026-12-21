@@ -907,7 +907,11 @@ fn check_workspace(
         .packages
         .iter()
         .map(|package| {
-            in_scope(&package.dir) || scopes.iter().any(|scope| inside(&package.dir, scope))
+            // A generated manifest is apart from the package its code is in.
+            let mut dirs = vec![package.dir.as_path()];
+            dirs.extend(package.targets.iter().filter_map(|t| t.root.parent()));
+            dirs.iter()
+                .any(|dir| in_scope(dir) || scopes.iter().any(|scope| inside(dir, scope)))
         })
         .collect();
     let targets: Vec<(usize, TargetKind, &Path)> = workspace

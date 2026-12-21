@@ -37,6 +37,8 @@ Run it from a task, a Git hook or CI; in a Vite+ workspace, add it to the task t
 | `scope`                  | `"@-"`                        | The npm scope of package names.                                                          |
 | `wrappersDir`            | `"com/npmjs"`                 | npm wrapper packages, relative to `packagesDir`.                                         |
 | `allowSourceDirectory`   | `false`                       | Allow a `src/` folder of TypeScript in packages without a `Cargo.toml` (framework layouts). |
+| `cratesDir`              | none                          | Generate every package's `Cargo.toml` into this directory, e.g. `"crates"` ([Generated crates](#generated-crates)). |
+| `separateCrates`         | `[]`                          | Package paths, each with everything below it, that stay crates of their own, while migrating to `cratesDir`. |
 | `crateOwnerPrefix`       | none                          | A path prefix left out of Cargo `[package]` names, e.g. `"org/example"`.                 |
 | `crateNameSeparator`     | `"-"`                         | `"-"` or `"_"` between path segments in Cargo crate names.                               |
 | `rustEntryPath`          | none                          | Enforce a specific Cargo `[lib]` entry path (e.g. `"+.rs"` or `"src/lib.rs"`), and matching `[[bin]]` directory for bin-only crates. |
@@ -90,6 +92,8 @@ Findings in code are suppressed with `// oxlint-disable…` or `// eslint-disabl
 | `flatcap/no-cross-package-reexports`         | A package never re-exports another package; only npm wrappers do.                       |
 | `flatcap/private-script-files`               | `_name` and `__name` scripts have a shebang and the executable bit.                     |
 | `flatcap/generated-files`                    | Dash-prefixed files say they are generated, and generated files are dash-prefixed.      |
+| `flatcap/rust-packages`                      | With `cratesDir`: every `cargo` field is valid and the generated files match it.        |
+| `flatcap/movable-rust-packages`              | With `cratesDir`: a Rust package's code does not depend on which crate it is in.          |
 
 ### Conventions
 
@@ -114,7 +118,7 @@ list those packages in `publicPackages`. A package with no dependents is not rep
 
 `no-dependency-cycles` reports each group of packages that reach each other through `dependencies`, `peerDependencies`
 or `optionalDependencies` once, with its shortest cycle. `devDependencies` are left out, and Cargo already rejects cycles
-between crates. Both rules check the whole workspace, so they run when the workspace root is checked.
+between crates. With `cratesDir`, `cargo` dependencies are checked too, apart from the npm ones. Both rules check the whole workspace, so they run when the workspace root is checked.
 
 Import checks cover static imports, re-exports, dynamic string imports (including constant templates), `require`,
 `require.resolve`, TypeScript import types, and import-equals. They follow `#` aliases, check declared dependencies,
@@ -164,6 +168,93 @@ do not use `tests/`, `benches/`, `examples/` or `crates/` directories. `package-
 - **Privacy:** `_` and detached-package restrictions apply to `workspace = true` dependencies on Flatcap
   crates, through `package =` renames.
 - **Manifest:** Rust packages may omit TypeScript `imports` and a root `exports` entry.
+
+### Generated crates
+
+With `cratesDir` set, a Rust package has no `Cargo.toml`. Its `package.json` has a `cargo` field, and
+`flatcap generate` writes the manifests:
+
+```json
+{
+  "name": "@-/org.example.frame.tick",
+  "type": "module",
+  "cargo": {
+    "dependencies": {
+      "@-/org.example.frame.clock": "workspace:*",
+      "serde": "catalog:",
+      "rayon": { "workspace": true, "features": ["web_spin_lock"] }
+    }
+  }
+}
+```
+
+The field takes Cargo's own keys: `package`, `lib`, `bin`, `test`, `bench`, `example`, `features`, `dependencies`,
+`dev-dependencies`, `build-dependencies`, `target` and `lints`. A package of the workspace is listed by its package name,
+with `"workspace:*"` or an object of Cargo's keys. Any other crate is listed as `"catalog:"` (its version is in the root
+`[workspace.dependencies]`), a version, or an object. Paths are relative to the package.
+
+flatcap fills in the rest: the crate's name, the library path (`+.rs`, or `rustEntryPath`), `build.rs`, the
+`description`, and every `[workspace.package]` key and `[workspace.lints]` of the root. Set a `cargo.package` key, or
+`cargo.lints`, to override what the workspace gives, or to `null` to leave it out.
+
+**Crates.** Nobody declares a crate boundary. Two packages share a crate when they are inside the same outermost Rust
+package and in the same layer. A package's layer is one higher than that of a package it depends on when that one is
+in another outermost package, or has to be a crate alone, and otherwise the same. So a dependency between two crates
+always goes to a lower layer, and crates cannot depend on each other in a cycle. Packages that do are reported.
+
+Packages that share a crate share its dependencies. Their features are joined, but the version has to be written the
+same way in each, so prefer `"catalog:"`.
+
+A package is a crate alone only where Rust or Cargo leaves no choice. The reason is at the top of its `Cargo.toml`:
+
+- it has a `build.rs`, an exported macro, optional or build dependencies, or any `cargo` key
+  other than `dependencies`, `dev-dependencies` and `target`;
+- another package lists it as an optional dependency;
+- its `+.rs` starts with a `#![cfg(…)]` that asks for `test` or a feature, which are settings of one crate;
+- its tests use a package that depends on it, or list the package itself.
+
+A crate with one package has that package's name. One with several is named after the outermost package and counted
+from the bottom, such as `org-example-frame-layer1`, and has a generated `lib.rs` with a module for each. Code that can
+only name a crate, such as a binary, an integration test or a crate outside `packagesDir`, uses the package's own
+crate name: flatcap then adds a small crate of that name that re-exports the module.
+
+**Wiring.** Rust files name another package as `super::<its crate name>`, wherever it is. flatcap writes the `use` lines
+behind that name to `-packages.rs`, and the entry file takes them in:
+
+```rust
+include!("-packages.rs");
+
+mod step;
+pub use step::step;
+```
+
+So no Rust code changes when a package moves to another crate. A package keeps its private names from the others in its
+crate, because each is a module and rustc checks it. A package that is only for some platforms starts its `+.rs` with
+`#![cfg(…)]`, and flatcap repeats that condition on every `use` of it.
+
+**Setup.** The root `Cargo.toml` stays as it is, with `members = ["crates/*"]` for the packages. Crates outside
+`packagesDir` depend on a package with `path = "…/crates/<crate>"`. Run `flatcap generate` after installing and before
+Cargo; it writes only what changed. The crate name of a `_` package has a double underscore, so set
+`non_snake_case = "allow"` in `[workspace.lints.rust]`. The generated files hold nothing of their own, so Git can
+ignore them:
+
+```gitignore
+/crates/
+-packages.rs
+```
+
+| Option                       | Meaning                                                                                      |
+| ---------------------------- | -------------------------------------------------------------------------------------------- |
+| `--check`                    | Write nothing. List the generated files that are missing or out of date, and exit with 1 if there are any. |
+| `--settings`, `--cwd`        | As for `flatcap check`.                                                                      |
+
+Cargo runs tests and build scripts, and sets `CARGO_MANIFEST_DIR`, in the folder of the manifest. That is
+`crates/<crate>` and not the package, so name files relative to the source file, with `include_str!` or `file!`.
+
+`rust-packages` reports a `cargo` field that cannot be generated from, packages that depend on each other, and stale
+files. A package with its own `Cargo.toml` is reported unless that is a standalone workspace. `movable-rust-packages`
+reports what rustc accepts only because of the crate a package is in now: `crate::`, `pub(crate)`, a `super::` that
+leaves the package, a crate or package it does not list, an `impl` for another package's type, and `CARGO_*` variables.
 
 ### Rust name resolution
 

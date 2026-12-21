@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use flatcap::{check_files, paths, resolve, settings::Config, CODE_EXTENSIONS};
+use flatcap::{check_files, crates, modules, paths, resolve, settings::Config, CODE_EXTENSIONS};
 use ignore::overrides::OverrideBuilder;
 use ignore::WalkBuilder;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,23 @@ struct Cli {
 enum Command {
     /// Check the workspace: package layout, names, manifests, imports, entrypoints and Rust packages.
     Check(Args),
+    /// Write the Cargo.toml of each crate, and the module wiring of each Rust package, from the `cargo` field
+    /// of the packages' package.json. Needs `cratesDir` in the configuration.
+    Generate(GenerateArgs),
+}
+
+#[derive(clap::Args)]
+struct GenerateArgs {
+    /// Write nothing; exit with 1 if a generated file is missing or out of date.
+    #[arg(long)]
+    check: bool,
+    /// Configuration as a JSON object, or `@path/to/config.json`, in place of the `flatcap` field of the
+    /// root package.json.
+    #[arg(long)]
+    settings: Option<String>,
+    /// The workspace root (default: the working directory).
+    #[arg(long)]
+    cwd: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -90,7 +107,10 @@ fn selected_rules(args: &[String]) -> Result<Option<Vec<String>>, String> {
         let name = arg.strip_prefix("flatcap/").unwrap_or(arg);
         if name == "rust-resolve" {
             selected.extend(resolve::RULES.iter().map(|r| r.to_string()));
-        } else if FILE_RULES.contains(&name) || resolve::RULES.contains(&name) {
+        } else if [&FILE_RULES[..], &resolve::RULES, &modules::RULES]
+            .iter()
+            .any(|rules| rules.contains(&name))
+        {
             selected.push(name.to_string());
         } else {
             return Err(format!("unknown rule {arg}"));
@@ -125,8 +145,74 @@ fn load_config(raw: Option<&str>, cwd: &Path) -> Result<Config, String> {
 }
 
 fn main() -> ExitCode {
-    let Command::Check(args) = Cli::parse().command;
-    check(args)
+    match Cli::parse().command {
+        Command::Check(args) => check(args),
+        Command::Generate(args) => generate(args),
+    }
+}
+
+fn working_directory(given: Option<PathBuf>) -> Result<PathBuf, String> {
+    given
+        .map(Ok)
+        .unwrap_or_else(std::env::current_dir)
+        .and_then(std::path::absolute)
+        .map(|cwd| paths::normalize(&cwd))
+        .map_err(|error| error.to_string())
+}
+
+fn generate(args: GenerateArgs) -> ExitCode {
+    let fail = |message: String| {
+        eprintln!("flatcap: {message}");
+        ExitCode::from(2)
+    };
+    let cwd = match working_directory(args.cwd) {
+        Ok(cwd) => cwd,
+        Err(message) => return fail(message),
+    };
+    let settings = match load_config(args.settings.as_deref(), &cwd) {
+        Ok(config) => config.settings,
+        Err(message) => return fail(message),
+    };
+    let Some(plan) = crates::plan_workspace(&settings, &cwd) else {
+        return fail(
+            "set cratesDir in the flatcap field of package.json, such as \"crates\"".into(),
+        );
+    };
+    let shown = |path: &Path| paths::relative(&cwd, path);
+    if !plan.problems.is_empty() {
+        for problem in &plan.problems {
+            let manifest = shown(&problem.dir.join("package.json"));
+            eprintln!("{manifest}: {}", problem.message);
+        }
+        eprintln!(
+            "flatcap: {} problems; nothing was written",
+            plan.problems.len()
+        );
+        return ExitCode::from(1);
+    }
+    if args.check {
+        let stale = plan.stale();
+        for path in &stale {
+            println!("{}", shown(path));
+        }
+        eprintln!(
+            "flatcap: {} of {} generated files are missing or out of date",
+            stale.len(),
+            plan.files.len()
+        );
+        return ExitCode::from(u8::from(!stale.is_empty()));
+    }
+    match plan.write() {
+        Ok(changed) => {
+            eprintln!(
+                "flatcap: {} packages in {} crates; {changed} files changed",
+                plan.packages.len(),
+                plan.crates.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(format!("cannot write the generated files: {error}")),
+    }
 }
 
 fn check(args: Args) -> ExitCode {
@@ -155,13 +241,8 @@ fn check(args: Args) -> ExitCode {
     let selects = |name: &str| rules.as_ref().is_none_or(|r| r.iter().any(|s| s == name));
     let file_rules = FILE_RULES.iter().any(|name| selects(name));
     let rust_rules = resolve::RULES.iter().any(|name| selects(name));
-    let cwd = match args
-        .cwd
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(std::env::current_dir)
-    {
-        Ok(cwd) => paths::normalize(&cwd),
+    let cwd = match working_directory(args.cwd.clone()) {
+        Ok(cwd) => cwd,
         Err(error) => {
             eprintln!("flatcap: {error}");
             return ExitCode::from(2);
@@ -232,7 +313,7 @@ fn check(args: Args) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     // The Rust rules read other files and share nothing with the file rules, so both run at once.
-    let (mut findings, report) = std::thread::scope(|scope| {
+    let (mut findings, report, generated) = std::thread::scope(|scope| {
         let rust = rust_rules.then(|| {
             let roots = &roots;
             scope.spawn(move || {
@@ -250,18 +331,32 @@ fn check(args: Args) -> ExitCode {
         } else {
             Vec::new()
         };
+        let generated = modules::RULES
+            .iter()
+            .any(|name| selects(name))
+            .then(|| modules::check(&settings, &cwd));
         let findings = check_files(settings, cwd.clone(), &files, &workspaces);
         let report = rust.map(|thread| {
             thread
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         });
-        (findings, report)
+        (findings, report, generated)
     });
     let mut crates = 0;
-    if let Some(report) = report {
-        crates = report.crates;
-        findings.extend(report.findings);
+    if generated.is_some() || report.is_some() {
+        for finding in generated.unwrap_or_default() {
+            let file = PathBuf::from(&finding.file);
+            if roots.iter().any(|root| paths::inside(root, &file))
+                && !overrides.matched(&file, false).is_ignore()
+            {
+                findings.push(finding);
+            }
+        }
+        if let Some(report) = report {
+            crates = report.crates;
+            findings.extend(report.findings);
+        }
         findings.sort_by(|a, b| {
             (&a.file, a.start, &a.rule_id, &a.message)
                 .cmp(&(&b.file, b.start, &b.rule_id, &b.message))

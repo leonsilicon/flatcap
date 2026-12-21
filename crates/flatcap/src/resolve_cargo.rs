@@ -139,7 +139,7 @@ pub fn ignored(root: &Path, path: &Path) -> bool {
     false
 }
 
-fn expand_member(root: &Path, pattern: &str) -> Vec<PathBuf> {
+pub(crate) fn expand_member(root: &Path, pattern: &str) -> Vec<PathBuf> {
     let mut dirs = vec![root.to_path_buf()];
     for part in pattern.split('/').filter(|p| !p.is_empty() && *p != ".") {
         if part == ".." {

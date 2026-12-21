@@ -1,5 +1,6 @@
 //! Flatcap's architecture checks in one parallel pass over a workspace.
 
+pub mod crates;
 pub mod directives;
 pub mod facts;
 pub mod generated;
@@ -7,6 +8,7 @@ pub mod graph;
 pub mod json;
 pub mod layout;
 pub mod manifest;
+pub mod modules;
 pub mod paths;
 pub mod resolve;
 mod resolve_cargo;

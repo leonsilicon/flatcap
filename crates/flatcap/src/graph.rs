@@ -1,6 +1,7 @@
 //! The checks of the package graph as a whole: `no-dependency-cycles` and
 //! `no-needlessly-public-packages`.
 
+use crate::crates::cargo_dependency_names;
 use crate::layout::{repository_files, trim_slashes, under_prefix};
 use crate::paths::*;
 use crate::rules::Diagnostic;
@@ -18,7 +19,15 @@ const CARGO_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-depe
 
 /// Both rules' findings about the workspace, each at a package's package.json.
 pub fn workspace_findings(env: &Env, scan: &Scan) -> Vec<Diagnostic> {
-    let mut findings = dependency_cycles(env, &scan.packages);
+    let mut findings = dependency_cycles(env, &scan.packages, |manifest| {
+        dependency_names(manifest, &RUNTIME_FIELDS).collect()
+    });
+    if env.settings.crates_dir.is_some() {
+        // Rust and TypeScript are loaded apart, so a cycle needs both of its directions in one of them.
+        findings.extend(dependency_cycles(env, &scan.packages, |manifest| {
+            cargo_dependency_names(manifest, false)
+        }));
+    }
     findings.extend(needlessly_public(env, scan));
     findings
 }
@@ -67,7 +76,11 @@ fn dependency_names<'a>(
         .flat_map(|map| map.keys().map(String::as_str))
 }
 
-fn dependency_cycles(env: &Env, packages: &[Arc<PackageInfo>]) -> Vec<Diagnostic> {
+fn dependency_cycles(
+    env: &Env,
+    packages: &[Arc<PackageInfo>],
+    listed_in: impl Fn(&Value) -> Vec<&str>,
+) -> Vec<Diagnostic> {
     let by_name = names(packages);
     let allowed: Vec<bool> = packages
         .iter()
@@ -85,7 +98,8 @@ fn dependency_cycles(env: &Env, packages: &[Arc<PackageInfo>]) -> Vec<Diagnostic
             let Some(manifest) = info.manifest.as_ref().filter(|_| !allowed[index]) else {
                 return Vec::new();
             };
-            let targets: BTreeSet<usize> = dependency_names(manifest, &RUNTIME_FIELDS)
+            let targets: BTreeSet<usize> = listed_in(manifest)
+                .into_iter()
                 .filter_map(|name| by_name.get(name).copied())
                 .filter(|target| *target != index && !allowed[*target])
                 .collect();
@@ -115,7 +129,7 @@ fn dependency_cycles(env: &Env, packages: &[Arc<PackageInfo>]) -> Vec<Diagnostic
 
 /// The groups of two or more nodes that all reach each other (Tarjan's algorithm, without recursion),
 /// each sorted.
-fn cyclic_groups(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(crate) fn cyclic_groups(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     const UNSEEN: usize = usize::MAX;
     let mut order = vec![UNSEEN; edges.len()];
     let mut low = vec![0; edges.len()];
@@ -168,7 +182,7 @@ fn cyclic_groups(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
 }
 
 /// The shortest cycle in a cyclic group, starting at its first node.
-fn shortest_cycle(edges: &[Vec<usize>], group: &[usize]) -> Vec<usize> {
+pub(crate) fn shortest_cycle(edges: &[Vec<usize>], group: &[usize]) -> Vec<usize> {
     let mut best: Vec<usize> = Vec::new();
     for &start in group {
         // Nodes before `start` were tried already: a shorter cycle through one of them was found then.
@@ -300,7 +314,9 @@ fn package_users(env: &Env, scan: &Scan) -> Vec<BTreeSet<PathBuf>> {
             }
         };
         if let Some(manifest) = manifest {
-            for name in dependency_names(manifest, &crate::manifest::DEPENDENCY_FIELDS) {
+            for name in dependency_names(manifest, &crate::manifest::DEPENDENCY_FIELDS)
+                .chain(cargo_dependency_names(manifest, true))
+            {
                 if let Some(target) = by_name.get(name) {
                     users[*target].insert(dir.clone());
                 }

@@ -4,7 +4,7 @@
 use crate::json::{self, is_object, truthy};
 use crate::paths::*;
 use crate::rules::Diagnostic;
-use crate::rust::Scan;
+use crate::rust::{is_rust_package, Scan};
 use crate::settings::Settings;
 use dashmap::DashMap;
 use serde_json::Value;
@@ -181,9 +181,7 @@ impl<'a> Env<'a> {
             || owner_segments
                 .as_ref()
                 .is_some_and(|s| s.iter().any(|s| s == "__tests__"));
-        let owner_has_cargo = owner
-            .as_ref()
-            .is_some_and(|o| exists(&o.dir.join("Cargo.toml")));
+        let owner_has_cargo = owner.as_ref().is_some_and(|o| is_rust_package(settings, o));
         let src = settings.allow_source_directory == Some(true)
             && folders.first().map(String::as_str) == Some("src")
             && !owner_has_cargo;

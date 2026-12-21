@@ -1,6 +1,7 @@
 //! Rust package rules, and the workspace scan that `package-manifest` shares between files.
 
 use crate::paths::*;
+use crate::settings::Settings;
 use crate::workspace::{relative_path, Env, PackageInfo};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,6 +35,20 @@ fn is_skipped_dir_name(name: &str) -> bool {
 
 pub fn has_package_cargo(dir: &Path) -> bool {
     is_file(&dir.join("Cargo.toml"))
+}
+
+/// The entry file of a Rust package's library where flatcap generates the manifests.
+pub fn rust_entry(settings: &Settings, dir: &Path) -> Option<PathBuf> {
+    let entry = normalize_manifest_path(settings.rust_entry_path.as_deref().unwrap_or("+.rs"));
+    Some(dir.join(entry)).filter(|file| is_file(file))
+}
+
+/// Whether a package holds Rust code. With `cratesDir` set it says so in package.json, or by its entry
+/// file, and otherwise by its Cargo.toml.
+pub fn is_rust_package(settings: &Settings, info: &PackageInfo) -> bool {
+    has_package_cargo(&info.dir)
+        || (settings.crates_dir.is_some()
+            && (info.field("cargo").is_some() || rust_entry(settings, &info.dir).is_some()))
 }
 
 pub fn package_path_key(env: &Env, dir: &Path) -> String {
@@ -250,7 +265,15 @@ fn crate_restriction(
 ) -> Option<String> {
     let lib = normalize_crate_lib_name(crate_name);
     let target = crates.index.get(&lib)?;
-    let target_name = target.info.name.as_deref()?;
+    let parent = protected_parent(env, &env.info(importer_dir), &target.info)?;
+    Some(format!(
+        "rust dependency {crate_name} is protected to {parent} and its descendants"
+    ))
+}
+
+/// The package that a `_` folder protects `target` to, when `importer` is not inside it.
+pub fn protected_parent(env: &Env, importer: &PackageInfo, target: &PackageInfo) -> Option<String> {
+    let target_name = target.name.as_deref()?;
     let scope = env.scope.clone();
     let after = &target_name[target_name.find('/').map(|i| i + 1).unwrap_or(0)..];
     let parts: Vec<&str> = after.split('.').collect();
@@ -259,18 +282,16 @@ fn crate_restriction(
             continue;
         }
         let parent = format!("{scope}/{}", parts[..index].join("."));
-        let importer_name = env.info(importer_dir).name.clone();
-        let allowed = importer_name
+        let allowed = importer
+            .name
             .as_deref()
             .is_some_and(|n| n == parent || n.starts_with(&format!("{parent}.")));
-        let detached = inside(&env.packages, importer_dir)
-            && segments(&relative_path(&env.packages, importer_dir))
+        let detached = inside(&env.packages, &importer.dir)
+            && segments(&relative_path(&env.packages, &importer.dir))
                 .iter()
                 .any(|s| s.starts_with('+'));
         if detached || !allowed {
-            return Some(format!(
-                "rust dependency {crate_name} is protected to {parent} and its descendants"
-            ));
+            return Some(parent);
         }
     }
     None
@@ -666,6 +687,71 @@ fn collect_dependency_tables<'a>(value: &'a Table, out: &mut Vec<&'a Value>) {
     }
 }
 
+/// Where a Rust package may keep its files.
+fn layout_problems(
+    env: &Env,
+    dir: &Path,
+    cargo: &Table,
+    cargo_rel: &str,
+    problems: &mut Vec<String>,
+) {
+    let path_key = package_path_key(env, dir);
+    let allow_subfolders = env.settings.allow_rust_src_subfolders.contains(&path_key);
+    scan_src_rust(dir, cargo, cargo_rel, &path_key, allow_subfolders, problems);
+    check_rust_entry_path(env, dir, cargo, cargo_rel, problems);
+
+    let build_rs = dir.join("build.rs");
+    if exists(&build_rs) && !is_file(&build_rs) {
+        problems.push("build.rs must be a file beside Cargo.toml".to_string());
+    }
+    for name in FORBIDDEN_PACKAGE_DIRS {
+        if exists(&dir.join(name)) {
+            problems.push(format!(
+                "remove forbidden Rust layout directory {name}/ from the package"
+            ));
+        }
+    }
+}
+
+/// The layout checks of a package whose Cargo.toml flatcap generates. `crates.rs` checks the rest of its
+/// `cargo` field.
+fn generated_layout_problems(env: &Env, info: &PackageInfo, problems: &mut Vec<String>) {
+    let mut cargo = Table::new();
+    let target_paths = |key: &str| -> Vec<Value> {
+        let targets = info.field("cargo").and_then(|cargo| cargo.get(key));
+        let targets = match targets {
+            Some(serde_json::Value::Array(items)) => items.as_slice(),
+            _ => &[],
+        };
+        targets
+            .iter()
+            .filter_map(|target| target.get("path")?.as_str())
+            .map(|path| Value::Table(Table::from_iter([("path".to_string(), Value::from(path))])))
+            .collect()
+    };
+    for key in ["bin", "test", "bench", "example"] {
+        let targets = target_paths(key);
+        if !targets.is_empty() {
+            cargo.insert(key.to_string(), Value::Array(targets));
+        }
+    }
+    let stated = info
+        .field("cargo")
+        .and_then(|cargo| cargo.get("lib")?.get("path")?.as_str());
+    let entry = rust_entry(env.settings, &info.dir).map(|file| relative_path(&info.dir, &file));
+    if let Some(path) = stated.map(str::to_owned).or(entry) {
+        let lib = Table::from_iter([("path".to_string(), Value::from(path))]);
+        cargo.insert("lib".to_string(), Value::Table(lib));
+    } else if !cargo.contains_key("bin") {
+        let entry = env.settings.rust_entry_path.as_deref().unwrap_or("+.rs");
+        problems.push(format!(
+            "a Rust package needs a library at {entry} or a cargo.bin"
+        ));
+        return;
+    }
+    layout_problems(env, &info.dir, &cargo, "package.json", problems);
+}
+
 pub fn rust_package_problems(
     env: &Env,
     info: &PackageInfo,
@@ -675,6 +761,9 @@ pub fn rust_package_problems(
     let mut problems = Vec::new();
     let cargo_path = info.dir.join("Cargo.toml");
     if !exists(&cargo_path) {
+        if is_rust_package(env.settings, info) {
+            generated_layout_problems(env, info, &mut problems);
+        }
         return problems;
     }
     let cargo_rel = relative_path(&env.root, &cargo_path).replace('\\', "/");
@@ -692,7 +781,6 @@ pub fn rust_package_problems(
     let package_name = package_table
         .and_then(|t| t.get("name"))
         .and_then(Value::as_str);
-    let path_key = package_path_key(env, &info.dir);
     let expected_name = expected_crate_name(env, &info.dir);
     if package_name != Some(expected_name.as_str()) {
         problems.push(format!(
@@ -724,28 +812,7 @@ pub fn rust_package_problems(
         }
     }
 
-    let allow_subfolders = env.settings.allow_rust_src_subfolders.contains(&path_key);
-    scan_src_rust(
-        &info.dir,
-        &cargo,
-        &cargo_rel,
-        &path_key,
-        allow_subfolders,
-        &mut problems,
-    );
-    check_rust_entry_path(env, &info.dir, &cargo, &cargo_rel, &mut problems);
-
-    let build_rs = info.dir.join("build.rs");
-    if exists(&build_rs) && !is_file(&build_rs) {
-        problems.push("build.rs must be a file beside Cargo.toml".to_string());
-    }
-    for name in FORBIDDEN_PACKAGE_DIRS {
-        if exists(&info.dir.join(name)) {
-            problems.push(format!(
-                "remove forbidden Rust layout directory {name}/ from the package"
-            ));
-        }
-    }
+    layout_problems(env, &info.dir, &cargo, &cargo_rel, &mut problems);
 
     let tests_dir = info.dir.join("__tests__");
     let declared = declared_test_bench_paths(&cargo);

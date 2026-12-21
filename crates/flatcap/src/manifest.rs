@@ -2,7 +2,7 @@
 
 use crate::json::{export_entry, is_object, leaves, non_null_leaves, object_entries};
 use crate::paths::*;
-use crate::rust::has_package_cargo;
+use crate::rust::is_rust_package;
 use crate::workspace::{
     file_exists, has_code_extension, local_target, relative_specifier, strip_code_extension, Env,
     PackageInfo,
@@ -54,7 +54,7 @@ fn valid_target(value: Option<&Value>) -> bool {
 
 pub fn manifest_problems(env: &Env, info: &PackageInfo) -> Vec<String> {
     let mut problems = Vec::new();
-    let rust_package = has_package_cargo(&info.dir);
+    let rust_package = is_rust_package(env.settings, info);
     let Some(manifest) = info.manifest.as_ref() else {
         return vec!["package.json must contain a valid JSON object".to_string()];
     };

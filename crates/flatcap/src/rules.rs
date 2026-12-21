@@ -8,7 +8,7 @@ use crate::manifest::{
     manifest_problems, reverse_dns_name, script_prefixed_segment, DEPENDENCY_FIELDS,
 };
 use crate::paths::*;
-use crate::rust::{collect_scan, has_package_cargo, rust_package_problems, Scan};
+use crate::rust::{collect_scan, is_rust_package, rust_package_problems, Scan};
 use crate::workspace::{
     clean_specifier, export_entry, file_exists, local_target, package_name, relative_specifier,
     Env, PackageInfo,
@@ -116,7 +116,10 @@ fn package_manifest(env: &Env, r: &mut Reporter) {
         return;
     }
     let owner = env.owner.clone();
-    let needs_scan = full_walk || owner.as_ref().is_some_and(|o| has_package_cargo(&o.dir));
+    let needs_scan = full_walk
+        || owner
+            .as_ref()
+            .is_some_and(|o| is_rust_package(env.settings, o));
     let cell = scan_for(env);
     let scan: Option<&Scan> = if needs_scan {
         Some(cell.get_or_init(|| collect_scan(env)))
