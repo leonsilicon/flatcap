@@ -355,6 +355,287 @@ path = "packages/org/example/bin-only"
         .map(|f| (f["file"].as_str().unwrap(), f["message"].as_str().unwrap()))
         .collect();
     assert_eq!(msgs.len(), 1, "{msgs:?}");
-    assert!(msgs[0].0.ends_with("packages/org/example/custom-dir/package.json"));
-    assert!(msgs[0].1.contains("[lib] path must be \"+.rs\""), "{msgs:?}");
+    assert!(msgs[0]
+        .0
+        .ends_with("packages/org/example/custom-dir/package.json"));
+    assert!(
+        msgs[0].1.contains("[lib] path must be \"+.rs\""),
+        "{msgs:?}"
+    );
+}
+
+fn rules_at(findings: &serde_json::Value) -> Vec<(String, String)> {
+    findings
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let file = f["file"].as_str().unwrap();
+            let file = file
+                .rsplit_once("/packages/")
+                .map_or(file, |(_, rest)| rest);
+            let rule = f["ruleId"].as_str().unwrap().trim_start_matches("flatcap/");
+            (file.to_string(), rule.to_string())
+        })
+        .collect()
+}
+
+fn listed(root: &Path, extra: &[&str]) -> Vec<String> {
+    let output = Command::new(env!("CARGO_BIN_EXE_flatcap"))
+        .args(["check", "--list-files", "--cwd", root.to_str().unwrap()])
+        .args(extra)
+        .output()
+        .unwrap();
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| line.rsplit_once("/packages/").unwrap().1.to_string())
+        .collect()
+}
+
+#[test]
+fn ignore_files_apply_as_git_reads_them() {
+    let dir = workspace();
+    let root = dir.path();
+    write(
+        root,
+        ".gitignore",
+        "out/\n*.gen.ts\n!keep.gen.ts\n/packages/a/rooted.ts\n",
+    );
+    write(root, ".ignore", "packages/a/quiet.ts\n");
+    write(root, "packages/a/.gitignore", "nested.ts\n!out.gen.ts\n");
+    for file in [
+        "a/out/x.ts",
+        "a/x.gen.ts",
+        "a/keep.gen.ts",
+        "a/out.gen.ts",
+        "a/rooted.ts",
+        "a/b/rooted.ts",
+        "a/quiet.ts",
+        "a/nested.ts",
+        "a/b/nested.ts",
+        "a/node_modules/x/index.ts",
+        "a/.hidden/x.ts",
+        "a/text.md",
+        "a/z.mts",
+    ] {
+        write(root, &format!("packages/{file}"), "");
+    }
+    let expected = [
+        "a/.hidden/x.ts",
+        "a/b/rooted.ts",
+        "a/keep.gen.ts",
+        "a/out.gen.ts",
+        "a/z.mts",
+    ];
+    assert_eq!(listed(root, &["packages/a"]), expected);
+    let all = listed(root, &[]);
+    assert!(expected.iter().all(|file| all.iter().any(|f| f == file)));
+    assert_eq!(all.len(), expected.len() + 2, "{all:?}");
+    assert_eq!(
+        listed(root, &["packages/a", "--ignore-pattern", "packages/a/b/**"]),
+        ["a/.hidden/x.ts", "a/keep.gen.ts", "a/out.gen.ts", "a/z.mts"]
+    );
+    // A file that is asked for is checked, ignored or not, and only once.
+    assert_eq!(
+        listed(root, &["packages/a/nested.ts", "packages/a/nested.ts"]),
+        ["a/nested.ts"]
+    );
+}
+
+#[test]
+fn a_repository_inside_the_workspace_has_its_own_gitignore() {
+    let dir = workspace();
+    let root = dir.path();
+    write(root, ".gitignore", "*.gen.ts\n");
+    write(root, "packages/a/x.gen.ts", "");
+    write(root, "packages/b/.git/HEAD", "");
+    write(root, "packages/b/x.gen.ts", "");
+    let files = listed(root, &[]);
+    assert!(files.contains(&"b/x.gen.ts".to_string()), "{files:?}");
+    assert!(!files.contains(&"a/x.gen.ts".to_string()), "{files:?}");
+}
+
+#[test]
+fn ignored_code_still_has_its_manifest_checked() {
+    let dir = workspace();
+    let root = dir.path();
+    package(root, "org/example/other", "@-/wrong");
+    let (_, findings) = run(root, &["--ignore-pattern", "packages/org/example/other/**"]);
+    assert_eq!(
+        rules_at(&findings),
+        [(
+            "org/example/other/package.json".to_string(),
+            "package-manifest".to_string()
+        )]
+    );
+}
+
+#[test]
+fn a_directory_is_checked_with_the_packages_that_hold_no_code() {
+    let dir = workspace();
+    let root = dir.path();
+    write(
+        root,
+        "packages/org/other/empty/package.json",
+        r#"{"name":"wrong"}"#,
+    );
+    write(root, "packages/org/stray.md", "");
+    let manifest = |file: &str| (file.to_string(), "package-manifest".to_string());
+    for path in ["packages/org/other", "packages/org/other/empty"] {
+        let (code, findings) = run(root, &[path]);
+        assert_eq!(code, 1);
+        assert_eq!(
+            rules_at(&findings),
+            [manifest("org/other/empty/package.json")]
+        );
+    }
+    assert_eq!(run(root, &["packages/org/example"]).0, 0);
+    // What is outside any package is a question about the whole workspace.
+    let (_, findings) = run(root, &[]);
+    assert_eq!(
+        rules_at(&findings),
+        [
+            manifest("org/other/empty/package.json"),
+            (
+                "org/stray.md".to_string(),
+                "no-unpackaged-files".to_string()
+            )
+        ]
+    );
+}
+
+#[test]
+fn a_target_that_is_not_part_of_the_repository_yet_is_found_on_disk() {
+    let dir = workspace();
+    let root = dir.path();
+    write(root, ".gitignore", "generated/\n");
+    write(
+        root,
+        "packages/org/example/app/package.json",
+        r##"{"name":"@-/org.example.app","type":"module","imports":{"#impl":"./impl.ts","#made":"./generated/made.ts"},"exports":{".":"./+.ts"}}"##,
+    );
+    assert_eq!(run(root, &[]).0, 1);
+    write(
+        root,
+        "packages/org/example/app/generated/made.ts",
+        "export const made = 1;\n",
+    );
+    assert_eq!(run(root, &[]), (0, serde_json::json!([])));
+}
+
+#[test]
+fn a_name_in_the_wrong_case_is_missing_on_every_platform() {
+    let dir = workspace();
+    let root = dir.path();
+    write(
+        root,
+        "packages/org/example/app/package.json",
+        r##"{"name":"@-/org.example.app","type":"module","imports":{"#impl":"./Impl.ts"},"exports":{".":"./+.ts"}}"##,
+    );
+    let (_, findings) = run(root, &[]);
+    assert_eq!(
+        rules_at(&findings),
+        [
+            (
+                "org/example/app/+.ts".to_string(),
+                "no-unresolved-imports".to_string()
+            ),
+            (
+                "org/example/app/package.json".to_string(),
+                "package-manifest".to_string()
+            )
+        ]
+    );
+}
+
+#[test]
+fn deeply_nested_code_does_not_overflow_the_stack() {
+    let dir = workspace();
+    let nested = format!(
+        "export const value = {}1{};\n",
+        "(".repeat(20_000),
+        ")".repeat(20_000)
+    );
+    write(dir.path(), "packages/org/example/app/impl.ts", &nested);
+    assert_eq!(run(dir.path(), &[]).0, 0);
+}
+
+#[test]
+fn what_cannot_be_checked_is_named() {
+    let dir = workspace();
+    let root = dir.path();
+    write(root, "packages/org/example/app/broken.ts", "const = ;\n");
+    fs::write(
+        root.join("packages/org/example/app/binary.ts"),
+        [0xff, 0xfe, 0x00],
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_flatcap"))
+        .args([
+            "check",
+            "--cwd",
+            root.to_str().unwrap(),
+            "packages",
+            "gone.ts",
+        ])
+        .output()
+        .unwrap();
+    let messages = String::from_utf8(output.stderr).unwrap();
+    for expected in [
+        "gone.ts (does not exist)",
+        "app/broken.ts (does not parse)",
+        "app/binary.ts (cannot be read as UTF-8 text)",
+    ] {
+        assert!(messages.contains(expected), "{messages}");
+    }
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn a_reader_that_stops_early_is_no_error() {
+    let dir = workspace();
+    let root = dir.path();
+    for i in 0..400 {
+        write(
+            root,
+            &format!("packages/org/stray/{i}/{}.md", "x".repeat(200)),
+            "",
+        );
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_flatcap"))
+        .args(["check", "--cwd", root.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(messages, "flatcap: 400 findings in 2 files\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_read_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = workspace();
+    let root = dir.path();
+    let locked = root.join("packages/org/example/app/locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Permissions do not stop root.
+    if fs::read_dir(&locked).is_err() {
+        let output = Command::new(env!("CARGO_BIN_EXE_flatcap"))
+            .args(["check", "--cwd", root.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let messages = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            messages.contains("app/locked (cannot be read)"),
+            "{messages}"
+        );
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 }

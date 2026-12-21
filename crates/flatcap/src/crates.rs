@@ -9,17 +9,18 @@
 //! flatcap writes `<cratesDir>/<crate>/Cargo.toml` for each crate, a `lib.rs` beside it that declares the packages
 //! sharing it, and a `-packages.rs` beside a package's entry file that names the packages it lists.
 
+use crate::disk::{Disk, Kind, PackageInfo};
 use crate::graph::{cyclic_groups, shortest_cycle};
 use crate::layout::{trim_slashes, under_prefix};
 use crate::modules::rust_files;
 use crate::paths::*;
 use crate::resolve_cargo::expand_member;
 use crate::rust::{
-    all_packages, crate_name_separator, expected_crate_name, normalize_crate_lib_name,
-    package_path_key, protected_parent, read_cargo, rust_entry,
+    crate_name_separator, expected_crate_name, normalize_crate_lib_name, packages_below,
+    protected_parent, rust_entry,
 };
 use crate::settings::Settings;
-use crate::workspace::{Context, Env, PackageInfo};
+use crate::workspace::{Root, Roots};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -110,6 +111,7 @@ pub struct RustPackage {
     pub entry: Option<PathBuf>,
     /// What the entry file's `#![cfg(…)]` lines ask for, without which its module is not there.
     cfg: Vec<String>,
+    build_script: bool,
     /// The outermost Rust package around it, or itself.
     tree: usize,
     /// Why it cannot share a crate, if it cannot.
@@ -130,7 +132,7 @@ impl RustPackage {
             .iter()
             .any(|key| self.cargo.contains_key(*key))
             || self.deps.iter().any(|dep| dep.table == Table::Build)
-            || is_file(&self.info.dir.join("build.rs"))
+            || self.build_script
     }
 
     /// Its module's name in a shared crate: the library name, without the double underscore that rustc's
@@ -249,16 +251,26 @@ impl Plan {
 /// The plan for the workspace that `settings` and `cwd` describe, or `None` without `cratesDir`.
 pub fn plan_workspace(settings: &Settings, cwd: &Path) -> Option<Plan> {
     settings.crates_dir.as_ref()?;
-    let ctx = Context::new(settings.clone(), cwd.to_path_buf());
-    let env = Env::new(&ctx, &cwd.join("flatcap.workspace.js"), "");
-    plan(&env, &all_packages(&env))
+    let disk = Disk::default();
+    let dir = Roots::new(settings, cwd, &disk).of(cwd);
+    let root = Root::new(settings, &disk, dir);
+    crate::walk_packages(&root);
+    let mut plan = plan(&root, &packages_below(&root, &root.packages))?;
+    // A package in there would be missing, and what was generated for it would look like a leftover.
+    plan.problems
+        .extend(disk.take_unread().into_iter().map(|dir| Problem {
+            message: format!("{} cannot be read", root.relative(&dir)),
+            dir: root.dir.clone(),
+        }));
+    Some(plan)
 }
 
-pub fn plan(env: &Env, infos: &[Arc<PackageInfo>]) -> Option<Plan> {
-    let crates_dir = resolve(&env.root, env.settings.crates_dir.as_deref()?);
+/// The plan for the packages of a workspace, or `None` without `cratesDir`.
+pub fn plan(root: &Root, infos: &[Arc<PackageInfo>]) -> Option<Plan> {
+    let crates_dir = resolve(&root.dir, root.settings.crates_dir.as_deref()?);
     let mut planner = Planner {
-        env,
-        root: read_cargo(&env.root.join("Cargo.toml")).unwrap_or_default(),
+        root,
+        manifest: cargo_table(root.disk, &root.dir).unwrap_or_default(),
         crates_dir,
         plan: Plan::default(),
         outside: HashMap::new(),
@@ -279,9 +291,14 @@ pub fn plan(env: &Env, infos: &[Arc<PackageInfo>]) -> Option<Plan> {
     Some(planner.plan)
 }
 
+fn cargo_table(disk: &Disk, dir: &Path) -> Option<toml::Table> {
+    disk.cargo(dir).map(|cargo| cargo.table.clone())
+}
+
 struct Planner<'a> {
-    env: &'a Env<'a>,
-    root: toml::Table,
+    root: &'a Root<'a>,
+    /// The root Cargo.toml.
+    manifest: toml::Table,
     crates_dir: PathBuf,
     plan: Plan,
     /// The packages that crates outside packagesDir depend on, by those crates' names.
@@ -299,14 +316,18 @@ impl Planner<'_> {
     }
 
     fn workspace_table(&self, key: &str) -> Option<&toml::Table> {
-        self.root.get("workspace")?.as_table()?.get(key)?.as_table()
+        self.manifest
+            .get("workspace")?
+            .as_table()?
+            .get(key)?
+            .as_table()
     }
 
     fn collect(&mut self, infos: &[Arc<PackageInfo>]) {
         for info in infos {
             let cargo = info.field("cargo");
-            let entry = rust_entry(self.env.settings, &info.dir);
-            if exists(&info.dir.join("Cargo.toml")) {
+            let entry = rust_entry(self.root, &info.dir);
+            if self.root.disk.has(&info.dir, "Cargo.toml") {
                 if cargo.is_some() || !self.standalone(&info.dir) {
                     self.problem(
                         &info.dir,
@@ -324,7 +345,7 @@ impl Planner<'_> {
                     continue;
                 }
             };
-            let crate_name = expected_crate_name(self.env, &info.dir);
+            let crate_name = expected_crate_name(self.root, &info.dir);
             self.plan.packages.push(RustPackage {
                 info: info.clone(),
                 lib_name: normalize_crate_lib_name(&crate_name),
@@ -332,6 +353,7 @@ impl Planner<'_> {
                 cargo,
                 cfg: entry.as_deref().map(entry_conditions).unwrap_or_default(),
                 entry,
+                build_script: self.root.disk.has_file(&info.dir, "build.rs"),
                 tree: 0,
                 alone: None,
                 crate_index: 0,
@@ -343,7 +365,7 @@ impl Planner<'_> {
     /// Whether a package's own Cargo.toml is a workspace apart from the root's.
     fn standalone(&self, dir: &Path) -> bool {
         let excluded = self
-            .root
+            .manifest
             .get("workspace")
             .and_then(|w| w.get("exclude"))
             .and_then(toml::Value::as_array)
@@ -351,9 +373,14 @@ impl Planner<'_> {
                 items
                     .iter()
                     .filter_map(toml::Value::as_str)
-                    .any(|path| resolve(&self.env.root, path) == dir)
+                    .any(|path| resolve(&self.root.dir, path) == dir)
             });
-        excluded && read_cargo(&dir.join("Cargo.toml")).is_some_and(|c| c.contains_key("workspace"))
+        excluded
+            && self
+                .root
+                .disk
+                .cargo(dir)
+                .is_some_and(|c| c.table.contains_key("workspace"))
     }
 
     fn read_dependencies(&mut self, infos: &[Arc<PackageInfo>]) {
@@ -375,7 +402,7 @@ impl Planner<'_> {
             .workspace_table("dependencies")
             .map(|t| t.keys().cloned().collect())
             .unwrap_or_default();
-        let scope = format!("{}/", self.env.scope);
+        let scope = self.root.scope_prefix.clone();
         for index in 0..self.plan.packages.len() {
             let info = self.plan.packages[index].info.clone();
             let cargo = self.plan.packages[index].cargo.clone();
@@ -396,7 +423,7 @@ impl Planner<'_> {
             for key in ["bin", "test", "bench", "example"] {
                 for target in cargo.get(key).into_iter().flat_map(items) {
                     match target.get("path").and_then(Value::as_str) {
-                        Some(path) if is_file(&info.dir.join(path)) => {}
+                        Some(path) if self.root.disk.is_file(&resolve(&info.dir, path)) => {}
                         Some(path) => {
                             problems.push(format!("cargo.{key} path does not exist: {path}"))
                         }
@@ -459,7 +486,7 @@ impl Planner<'_> {
                                 }
                                 Some(target) => {
                                     if let Some(parent) = protected_parent(
-                                        self.env,
+                                        self.root,
                                         &info,
                                         &self.plan.packages[*target].info,
                                     ) {
@@ -520,8 +547,8 @@ impl Planner<'_> {
             .enumerate()
             .map(|(index, p)| (p.crate_name.as_str(), index))
             .collect();
-        let root = &self.env.root;
-        let workspace = self.root.get("workspace");
+        let root = &self.root.dir;
+        let workspace = self.manifest.get("workspace");
         let strings = |key: &str| -> Vec<String> {
             workspace
                 .and_then(|w| w.get(key)?.as_array())
@@ -531,7 +558,7 @@ impl Planner<'_> {
                 .collect()
         };
         let shared = self.workspace_table("dependencies");
-        let patches = self.root.get("patch").and_then(toml::Value::as_table);
+        let patches = self.manifest.get("patch").and_then(toml::Value::as_table);
         let paths = |table: &toml::Table| -> Vec<PathBuf> {
             table
                 .values()
@@ -541,7 +568,7 @@ impl Planner<'_> {
         let mut queue: Vec<PathBuf> = ["members", "exclude"]
             .iter()
             .flat_map(|key| strings(key))
-            .flat_map(|pattern| expand_member(root, &pattern))
+            .flat_map(|pattern| expand_member(self.root.disk, root, &pattern))
             .collect();
         queue.extend(shared.into_iter().flat_map(paths));
         queue.extend(
@@ -561,7 +588,7 @@ impl Planner<'_> {
             if inside(&self.crates_dir, &dir) || found.contains_key(&dir) {
                 continue;
             }
-            let Some(cargo) = read_cargo(&dir.join("Cargo.toml")) else {
+            let Some(cargo) = cargo_table(self.root.disk, &dir) else {
                 continue;
             };
             let own = cargo
@@ -639,7 +666,6 @@ impl Planner<'_> {
     /// Why a package cannot share a crate, if it cannot.
     fn lone_reason(&self, index: usize) -> Option<String> {
         let package = &self.plan.packages[index];
-        let dir = &package.info.dir;
         if package.entry.is_none() {
             return Some("it has no library".to_string());
         }
@@ -650,7 +676,7 @@ impl Planner<'_> {
         {
             return Some(format!("it sets cargo.{key}"));
         }
-        if is_file(&dir.join("build.rs")) {
+        if package.build_script {
             return Some("it has a build.rs".to_string());
         }
         // `test` and features are settings of one crate, so another crate cannot repeat the condition.
@@ -678,7 +704,7 @@ impl Planner<'_> {
         };
         // An exported macro lives at the root of its crate.
         listed.or_else(optional).or_else(|| {
-            let exports = rust_files(package).iter().any(|(file, _)| {
+            let exports = rust_files(self.root.disk, package).iter().any(|(file, _)| {
                 std::fs::read_to_string(file).is_ok_and(|text| text.contains("#[macro_export"))
             });
             exports.then(|| "it exports a macro".to_string())
@@ -693,7 +719,7 @@ impl Planner<'_> {
             .enumerate()
             .map(|(index, p)| (p.info.dir.clone(), index))
             .collect();
-        let separate = &self.env.settings.separate_crates;
+        let separate = &self.root.settings.separate_crates;
         let mut used = vec![false; separate.len()];
         // Packages come in path order, so the package around one has its tree before it does.
         for index in 0..self.plan.packages.len() {
@@ -703,7 +729,7 @@ impl Planner<'_> {
                 None => index,
             };
             let alone = self.lone_reason(index).or_else(|| {
-                let key = package_path_key(self.env, &dir);
+                let key = relative(&self.root.packages, &dir);
                 let entry = separate
                     .iter()
                     .position(|path| under_prefix(&key, &trim_slashes(path)))?;
@@ -713,7 +739,7 @@ impl Planner<'_> {
             self.plan.packages[index].tree = tree;
             self.plan.packages[index].alone = alone;
         }
-        let root = self.env.root.clone();
+        let root = self.root.dir.clone();
         for (path, _) in separate.iter().zip(used).filter(|(_, used)| !used) {
             self.problem(
                 &root,
@@ -854,7 +880,7 @@ impl Planner<'_> {
                 _ => format!(
                     "{}{}layer{rank}",
                     self.plan.packages[tree].crate_name,
-                    crate_name_separator(self.env)
+                    crate_name_separator(self.root)
                 ),
             };
             names.insert(members[0], (name, members));
@@ -962,7 +988,7 @@ impl Planner<'_> {
     /// The nearest Rust package around a folder. A detached (`+`) folder is not part of its parent.
     fn enclosing(&self, dir: &Path, by_dir: &HashMap<PathBuf, usize>) -> Option<usize> {
         let mut current = dir;
-        while inside(&self.env.packages, current) {
+        while inside(&self.root.packages, current) {
             if file_name(current).starts_with('+') {
                 return None;
             }
@@ -975,14 +1001,14 @@ impl Planner<'_> {
     }
 
     fn check_root(&mut self) {
-        let member = format!("{}/*", self.env.relative_to_root(&self.crates_dir));
+        let member = format!("{}/*", self.root.relative(&self.crates_dir));
         let listed = self
-            .root
+            .manifest
             .get("workspace")
             .and_then(|w| w.get("members"))
             .and_then(toml::Value::as_array)
             .is_some_and(|items| items.iter().any(|m| m.as_str() == Some(member.as_str())));
-        let root = self.env.root.clone();
+        let root = self.root.dir.clone();
         if self.plan.packages.is_empty() {
             return;
         }
@@ -1005,8 +1031,8 @@ impl Planner<'_> {
 
     /// Adds a file to the plan, unless something flatcap did not write is in its place.
     fn write(&mut self, dir: &Path, path: PathBuf, text: String) {
-        if is_file(&path) && !is_generated(&path) {
-            let path = self.env.relative_to_root(&path);
+        if self.root.disk.is_file(&path) && !is_generated(&path) {
+            let path = self.root.relative(&path);
             self.problem(
                 dir,
                 format!(
@@ -1073,7 +1099,7 @@ impl Planner<'_> {
         let about = format!(
             "{} packages in {}.",
             shared.members.len(),
-            self.env.relative_to_root(&tree.info.dir)
+            self.root.relative(&tree.info.dir)
         );
         let mut out = self.library_manifest(&shared.name, &about);
         self.dependency_sections(index, &mut out);
@@ -1136,7 +1162,7 @@ impl Planner<'_> {
         for (key, value) in self.inherited() {
             table.entry(key).or_insert(value);
         }
-        if is_file(&dir.join("build.rs")) {
+        if package.build_script {
             table.insert("build".into(), up("build.rs"));
         }
         for (key, value) in own.into_iter().flatten() {
@@ -1155,7 +1181,7 @@ impl Planner<'_> {
         }
         let mut out = format!(
             "# {NOTICE} from {}. Do not edit.\n",
-            self.env.relative_to_root(&dir.join("package.json"))
+            self.root.relative(&dir.join("package.json"))
         );
         if let Some(reason) = &package.alone {
             out.push_str(&format!("# A crate of its own because {reason}.\n"));
@@ -1207,7 +1233,7 @@ impl Planner<'_> {
 
     /// Features may name a workspace package by its package name; Cargo wants the crate that holds it.
     fn features(&self, features: &Map<String, Value>) -> Map<String, Value> {
-        let scope = format!("{}/", self.env.scope);
+        let scope = self.root.scope_prefix.clone();
         let rewrite = |item: &str| {
             let (prefix, rest) = match item.strip_prefix("dep:") {
                 Some(rest) => ("dep:", rest),
@@ -1489,29 +1515,37 @@ impl Planner<'_> {
     fn find_leftovers(&mut self, infos: &[Arc<PackageInfo>]) {
         let mut leftovers = Vec::new();
         let mut strangers = Vec::new();
-        for (name, file_type) in read_dir_sorted(&self.crates_dir) {
+        let disk = self.root.disk;
+        for entry in disk.list(&self.crates_dir).iter() {
+            let dir = self.crates_dir.join(&*entry.name);
             for file in ["Cargo.toml", "lib.rs"] {
-                let path = self.crates_dir.join(&name).join(file);
-                if !file_type.is_dir() || !is_file(&path) || self.plan.files.contains_key(&path) {
+                let path = dir.join(file);
+                if entry.kind != Kind::Dir
+                    || !disk.is_file(&path)
+                    || self.plan.files.contains_key(&path)
+                {
                     continue;
                 }
                 if is_generated(&path) {
                     leftovers.push(path);
                 } else if file == "Cargo.toml" {
-                    strangers.push((name.clone(), path));
+                    strangers.push((entry.name.to_string(), path));
                 }
             }
         }
         for info in infos {
             let mut dirs = vec![info.dir.clone()];
             dirs.extend(
-                rust_entry(self.env.settings, &info.dir)
+                rust_entry(self.root, &info.dir)
                     .and_then(|entry| Some(entry.parent()?.to_path_buf()))
                     .filter(|dir| *dir != info.dir),
             );
             for dir in dirs {
                 let path = dir.join(WIRING_FILE);
-                if is_file(&path) && !self.plan.files.contains_key(&path) && is_generated(&path) {
+                if disk.is_file(&path)
+                    && !self.plan.files.contains_key(&path)
+                    && is_generated(&path)
+                {
                     leftovers.push(path);
                 }
             }
@@ -1520,12 +1554,12 @@ impl Planner<'_> {
         let packages = self.plan.packages.iter().map(|p| p.crate_name.clone());
         let shared = self.plan.crates.iter().map(|c| c.name.clone());
         let expected: HashSet<String> = packages.chain(shared).collect();
-        let root = self.env.root.clone();
+        let root = self.root.dir.clone();
         for (_, path) in strangers
             .iter()
             .filter(|(name, _)| !expected.contains(name))
         {
-            let path = self.env.relative_to_root(path);
+            let path = self.root.relative(path);
             self.problem(&root, format!("{path} was not generated by flatcap; describe the crate in a package's package.json"));
         }
     }

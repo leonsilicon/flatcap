@@ -133,7 +133,8 @@ mod tests {
     use std::path::Path;
 
     fn covered(source: &str, rule: &str, needle: &str) -> bool {
-        let facts = facts::parse(Path::new("a.ts"), source).unwrap();
+        let allocator = oxc_allocator::Allocator::default();
+        let facts = facts::parse(&allocator, Path::new("a.ts"), source).unwrap();
         facts
             .suppressions
             .covers(rule, source.find(needle).unwrap() as u32)

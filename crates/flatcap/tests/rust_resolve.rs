@@ -94,7 +94,19 @@ json = { package = "serde_json", version = "1" }
             .collect()
     }
 
+    /// Runs the check, and again with every file parsed in full: the first pass may only save time.
     fn run(&self, args: &[&str]) -> (i32, String) {
+        let result = self.run_once(args);
+        let thorough: Vec<&str> = args.iter().copied().chain(["--parse-all"]).collect();
+        assert_eq!(
+            result,
+            self.run_once(&thorough),
+            "the first pass hid a finding"
+        );
+        result
+    }
+
+    fn run_once(&self, args: &[&str]) -> (i32, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_flatcap"))
             .arg("check")
             .args(["--cwd", self.dir.path().to_str().unwrap()])
@@ -1468,5 +1480,101 @@ pub fn broken() {
             "app/_cli.rs:1 no-missing-rust-modules missingModuleFile",
             "app/_cli.rs:2 no-undeclared-rust-crates undeclaredCrate",
         ]);
+    }
+}
+
+/// What the first pass concludes without parsing in full; `run` holds it to the full parse.
+mod first_pass {
+    use super::*;
+
+    const MISSING: &str = "app/src/lib.rs:1 no-unresolved-rust-paths unresolvedCratePath";
+
+    #[test]
+    fn a_macro_in_a_module_no_build_has_is_not_exported() {
+        let exported = "#[macro_export] macro_rules! made { () => {} }";
+        let case = |lib: &str, module: &str, expected: &[&str]| {
+            let fixture = Fixture::new();
+            fixture.lib(lib).write("app/src/macros.rs", module);
+            assert_eq!(fixture.findings(), expected, "{lib}\n{module}");
+        };
+        case("use crate::made; mod macros;", exported, &[]);
+        case("use crate::made; #[cfg(test)] mod macros;", exported, &[]);
+        for cfg in [
+            "feature = \"gone\"",
+            "any()",
+            "all(test, feature = \"gone\")",
+        ] {
+            let lib = format!("use crate::made; #[cfg({cfg})] mod macros;");
+            case(&lib, exported, &[MISSING]);
+        }
+        let nested = "use crate::made; #[cfg(any())] mod outer { mod macros; }";
+        let fixture = Fixture::new();
+        fixture
+            .lib(nested)
+            .write("app/src/outer/macros.rs", exported);
+        fixture.reports(&[MISSING]);
+    }
+
+    #[test]
+    fn globs_lead_through_module_files() {
+        let glob_case = |lib: &str, expected: &[&str]| {
+            let fixture = Fixture::new();
+            fixture
+                .lib(lib)
+                .write(
+                    "app/src/inner.rs",
+                    "mod deep;\npub use deep::*;\npub struct Inner;",
+                )
+                .write(
+                    "app/src/inner/deep.rs",
+                    "pub use crate::*;\npub use super::*;\npub struct Deep;",
+                )
+                .write("app/src/other/mod.rs", "pub mod sub;")
+                .write("app/src/other/sub.rs", "pub enum Sub { A }");
+            assert_eq!(fixture.findings(), expected, "{lib}");
+        };
+        for path in ["inner", "self::inner", "crate::inner"] {
+            for name in ["Inner", "Deep"] {
+                glob_case(
+                    &format!("use crate::{name}; mod inner; pub use {path}::*;"),
+                    &[],
+                );
+            }
+            glob_case(
+                &format!("use crate::Missing; mod inner; pub use {path}::*;"),
+                &[MISSING],
+            );
+        }
+        glob_case(
+            "use crate::Sub; mod other; pub use other::{sub::*, sub};",
+            &[],
+        );
+        glob_case(
+            "use crate::A; mod other; pub use other::sub::*;",
+            &[MISSING],
+        );
+        // Nothing brings the names in.
+        glob_case("use crate::Inner; mod inner;", &[MISSING]);
+        glob_case(
+            "use crate::Inner; mod inner; fn f() { use inner::*; }",
+            &[MISSING],
+        );
+        glob_case(
+            "use crate::Inner; mod inner; mod m { pub use super::inner::*; }",
+            &[MISSING],
+        );
+    }
+
+    /// The rule stays silent when a name is declared under a `cfg`, whatever the `cfg` says.
+    #[test]
+    fn a_glob_of_a_module_file_that_may_be_empty() {
+        let fixture = Fixture::new();
+        fixture
+            .lib("use crate::Inner; mod inner; pub use inner::*;")
+            .write(
+                "app/src/inner.rs",
+                "#![cfg(feature = \"gone\")]\npub struct Inner;",
+            );
+        fixture.clean();
     }
 }

@@ -2,11 +2,13 @@
 //! `no-needlessly-public-packages`.
 
 use crate::crates::cargo_dependency_names;
-use crate::layout::{repository_files, trim_slashes, under_prefix};
+use crate::disk::{read_text, PackageInfo};
+use crate::layout::{all_files, trim_slashes, under_prefix};
+use crate::manifest::DEPENDENCY_FIELDS;
 use crate::paths::*;
-use crate::rules::Diagnostic;
-use crate::rust::{normalize_crate_lib_name, package_path_key, read_cargo, RootEntry, Scan};
-use crate::workspace::{has_code_extension, read_manifest, relative_path, Env, PackageInfo};
+use crate::rust::{normalize_crate_lib_name, RootEntry, Scan};
+use crate::workspace::{has_code_extension, package_name, Root};
+use crate::{finding_about, Finding};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -17,37 +19,34 @@ use std::sync::Arc;
 const RUNTIME_FIELDS: [&str; 3] = ["dependencies", "peerDependencies", "optionalDependencies"];
 const CARGO_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
-/// Both rules' findings about the workspace, each at a package's package.json.
-pub fn workspace_findings(env: &Env, scan: &Scan) -> Vec<Diagnostic> {
-    let mut findings = dependency_cycles(env, &scan.packages, |manifest| {
+pub const CYCLES: &str = "no-dependency-cycles";
+pub const PUBLIC: &str = "no-needlessly-public-packages";
+pub const RULES: [&str; 2] = [CYCLES, PUBLIC];
+
+/// Packages that depend on each other, each cycle at one package's package.json.
+pub fn dependency_cycles(root: &Root, packages: &[Arc<PackageInfo>]) -> Vec<Finding> {
+    let mut findings = cycles_through(root, packages, |manifest| {
         dependency_names(manifest, &RUNTIME_FIELDS).collect()
     });
-    if env.settings.crates_dir.is_some() {
+    if root.settings.crates_dir.is_some() {
         // Rust and TypeScript are loaded apart, so a cycle needs both of its directions in one of them.
-        findings.extend(dependency_cycles(env, &scan.packages, |manifest| {
+        findings.extend(cycles_through(root, packages, |manifest| {
             cargo_dependency_names(manifest, false)
         }));
     }
-    findings.extend(needlessly_public(env, scan));
     findings
 }
 
 fn finding(
-    env: &Env,
-    rule: &'static str,
-    message_id: &'static str,
+    root: &Root,
+    rule: &str,
+    message_id: &str,
     package: &PackageInfo,
     message: String,
-) -> Diagnostic {
-    let manifest = env.relative_to_root(&package.dir.join("package.json"));
-    Diagnostic {
-        rule,
-        message_id,
-        message: format!("{manifest}: {message}"),
-        start: 0,
-        end: 0,
-        subject: Some(manifest),
-    }
+) -> Finding {
+    let manifest = root.relative(&package.dir.join("package.json"));
+    let message = format!("{manifest}: {message}");
+    finding_about(root, &manifest, rule, message_id, message)
 }
 
 /// Whether a package path is one of `paths` (relative to packagesDir) or lies below one.
@@ -76,18 +75,18 @@ fn dependency_names<'a>(
         .flat_map(|map| map.keys().map(String::as_str))
 }
 
-fn dependency_cycles(
-    env: &Env,
+fn cycles_through(
+    root: &Root,
     packages: &[Arc<PackageInfo>],
     listed_in: impl Fn(&Value) -> Vec<&str>,
-) -> Vec<Diagnostic> {
+) -> Vec<Finding> {
     let by_name = names(packages);
     let allowed: Vec<bool> = packages
         .iter()
         .map(|p| {
             listed(
-                &env.settings.allow_dependency_cycles,
-                &package_path_key(env, &p.dir),
+                &root.settings.allow_dependency_cycles,
+                &relative(&root.packages, &p.dir),
             )
         })
         .collect();
@@ -122,7 +121,7 @@ fn dependency_cycles(
             } else {
                 format!("{} packages depend on each other in cycles; the shortest is {path}. Move what they share into a package of its own, or merge them.", group.len())
             };
-            finding(env, "no-dependency-cycles", "dependencyCycle", &packages[cycle[0]], message)
+            finding(root, CYCLES, "dependencyCycle", &packages[cycle[0]], message)
         })
         .collect()
 }
@@ -218,27 +217,21 @@ pub(crate) fn shortest_cycle(edges: &[Vec<usize>], group: &[usize]) -> Vec<usize
 }
 
 /// Public packages nested in a package that only packages inside that parent use.
-fn needlessly_public(env: &Env, scan: &Scan) -> Vec<Diagnostic> {
+pub fn needlessly_public(root: &Root, scan: &Scan) -> Vec<Finding> {
     let packages = &scan.packages;
-    let users = package_users(env, scan);
+    let users = package_users(root, scan);
     let dirs: BTreeMap<&Path, usize> = packages
         .iter()
         .enumerate()
         .map(|(index, info)| (info.dir.as_path(), index))
         .collect();
-    let detached = |dir: &Path| {
-        inside(&env.packages, dir)
-            && segments(&relative_path(&env.packages, dir))
-                .iter()
-                .any(|s| s.starts_with('+'))
-    };
     let mut findings = Vec::new();
     let mut reported: Vec<&Path> = Vec::new();
     // Parents sort before what they hold, and marking a folder protects everything inside it, so only
     // the outermost package of a tree is reported.
     for (&dir, &index) in &dirs {
-        let key = package_path_key(env, dir);
-        let parts = segments(&key);
+        let key = relative(&root.packages, dir);
+        let parts: Vec<&str> = segments(&key).collect();
         let Some(parent) = dir
             .parent()
             .and_then(|p| dirs.get(p))
@@ -248,7 +241,7 @@ fn needlessly_public(env: &Env, scan: &Scan) -> Vec<Diagnostic> {
         };
         let already_restricted = parts.iter().any(|s| s.starts_with(['_', '+', '@']));
         if already_restricted
-            || listed(&env.settings.public_packages, &key)
+            || listed(&root.settings.public_packages, &key)
             || reported.iter().any(|outer| inside(outer, dir))
         {
             continue;
@@ -261,7 +254,7 @@ fn needlessly_public(env: &Env, scan: &Scan) -> Vec<Diagnostic> {
             .filter(|user| !inside(dir, user))
             .all(|user| {
                 used = true;
-                inside(&parent.dir, user) && !detached(user)
+                inside(&parent.dir, user) && !root.detached(user)
             });
         if !contained || !used {
             continue;
@@ -270,8 +263,8 @@ fn needlessly_public(env: &Env, scan: &Scan) -> Vec<Diagnostic> {
         reported.push(dir);
         let folder = parts.last().unwrap();
         findings.push(finding(
-            env,
-            "no-needlessly-public-packages",
+            root,
+            PUBLIC,
             "couldBeInternal",
             info,
             format!(
@@ -285,7 +278,7 @@ fn needlessly_public(env: &Env, scan: &Scan) -> Vec<Diagnostic> {
 }
 
 /// For each package, the directories of the packages, apps and crates that depend on it.
-fn package_users(env: &Env, scan: &Scan) -> Vec<BTreeSet<PathBuf>> {
+fn package_users(root: &Root, scan: &Scan) -> Vec<BTreeSet<PathBuf>> {
     let packages = &scan.packages;
     let by_name = names(packages);
     let by_dir: HashMap<&Path, usize> = packages
@@ -294,27 +287,20 @@ fn package_users(env: &Env, scan: &Scan) -> Vec<BTreeSet<PathBuf>> {
         .map(|(index, info)| (info.dir.as_path(), index))
         .collect();
     let mut users = vec![BTreeSet::new(); packages.len()];
-    let files = repository_files(env, &[".".to_string()]);
+    let files = all_files(root);
     let mut manifests: BTreeSet<PathBuf> = packages.iter().map(|p| p.dir.clone()).collect();
     manifests.extend(
         files
             .iter()
             .filter(|file| matches!(file.rsplit('/').next(), Some("package.json" | "Cargo.toml")))
-            .filter_map(|file| Some(resolve(&env.root, file).parent()?.to_path_buf())),
+            .filter_map(|file| Some(root.dir.join(file).parent()?.to_path_buf())),
     );
     for dir in &manifests {
-        let own;
-        let manifest = match by_dir.get(dir.as_path()) {
-            Some(index) => packages[*index].manifest.as_ref(),
-            // The root lists packages to install them or link their scripts, which is not using them.
-            None if *dir == env.root => None,
-            None => {
-                own = read_manifest(dir);
-                own.as_ref()
-            }
-        };
+        let own = root.disk.package(dir);
+        // The root lists packages to install them or link their scripts, which is not using them.
+        let manifest = own.manifest.as_ref().filter(|_| *dir != root.dir);
         if let Some(manifest) = manifest {
-            for name in dependency_names(manifest, &crate::manifest::DEPENDENCY_FIELDS)
+            for name in dependency_names(manifest, &DEPENDENCY_FIELDS)
                 .chain(cargo_dependency_names(manifest, true))
             {
                 if let Some(target) = by_name.get(name) {
@@ -322,8 +308,8 @@ fn package_users(env: &Env, scan: &Scan) -> Vec<BTreeSet<PathBuf>> {
                 }
             }
         }
-        if let Some(cargo) = read_cargo(&dir.join("Cargo.toml")) {
-            for target in crate_dependencies(scan, &cargo) {
+        if let Some(cargo) = root.disk.cargo(dir) {
+            for target in crate_dependencies(scan, &cargo.table) {
                 if let Some(target) = by_dir.get(target.as_path()) {
                     users[*target].insert(dir.clone());
                 }
@@ -332,26 +318,24 @@ fn package_users(env: &Env, scan: &Scan) -> Vec<BTreeSet<PathBuf>> {
     }
     // A package that one of the root's own files names, such as vite.config.ts, is used by the root.
     for file in &files {
-        let path = resolve(&env.root, file);
+        let path = root.dir.join(file);
         let owned_by_root = path
             .ancestors()
             .skip(1)
             .find(|dir| manifests.contains(*dir))
-            .is_none_or(|dir| dir == env.root);
+            .is_none_or(|dir| dir == root.dir);
         if !owned_by_root || !has_code_extension(file) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        for quoted in text.split(['"', '\'', '`']) {
-            if quoted.starts_with(&format!("{}/", env.scope)) {
-                let name = crate::workspace::package_name(quoted);
-                if let Some(target) = by_name.get(name.as_str()) {
-                    users[*target].insert(env.root.clone());
+        read_text(&path, |text| {
+            for quoted in text.split(['"', '\'', '`']) {
+                if quoted.starts_with(&root.scope_prefix) {
+                    if let Some(target) = by_name.get(package_name(quoted)) {
+                        users[*target].insert(root.dir.clone());
+                    }
                 }
             }
-        }
+        });
     }
     users
 }

@@ -5,17 +5,18 @@
 //! Which packages share a crate can change with any dependency in the workspace, so the rule goes by what a
 //! package's own code says, and not by the crate it is in now.
 
-use crate::crates::{plan_workspace, Plan, RustPackage, WIRING_FILE};
+use crate::crates::{plan, Plan, RustPackage, WIRING_FILE};
+use crate::disk::{Disk, Kind, PackageInfo};
 use crate::paths::*;
-use crate::settings::Settings;
-use crate::{Finding, LineIndex};
+use crate::workspace::Root;
+use crate::{finding_about, Finding, LineIndex};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use rayon::prelude::*;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub const PACKAGES: &str = "rust-packages";
 pub const MOVABLE: &str = "movable-rust-packages";
@@ -50,73 +51,65 @@ const PRELUDE_TRAITS: [&str; 25] = [
     "TryInto",
 ];
 
-/// Every finding about the generated crates of the workspace at `cwd`, or none without `cratesDir`.
-pub fn check(settings: &Settings, cwd: &Path) -> Vec<Finding> {
-    let Some(plan) = plan_workspace(settings, cwd) else {
+/// The findings of both rules in the files that `wanted` accepts, or none without `cratesDir`.
+pub fn check(
+    root: &Root,
+    packages: &[Arc<PackageInfo>],
+    wanted: impl Fn(&Path) -> bool + Sync,
+) -> Vec<Finding> {
+    let Some(plan) = plan(root, packages) else {
         return Vec::new();
     };
     let mut findings: Vec<Finding> = plan
         .problems
         .iter()
         .map(|problem| {
-            let manifest = problem.dir.join("package.json");
-            let shown = relative(&normalize(cwd), &manifest);
-            whole_file(
-                &manifest,
-                "invalidRustPackage",
-                format!("{shown}: {}.", problem.message),
-            )
+            let manifest = root.relative(&problem.dir.join("package.json"));
+            let message = format!("{manifest}: {}.", problem.message);
+            finding_about(root, &manifest, PACKAGES, "invalidRustPackage", message)
         })
         .collect();
     let stale = plan.stale();
     if let Some(first) = stale.first().filter(|_| plan.problems.is_empty()) {
-        let first = relative(&normalize(cwd), first);
-        findings.push(whole_file(
-            &normalize(cwd).join("package.json"),
+        let message = format!(
+            "package.json: {} generated Rust files are missing or out of date, such as {}: run flatcap generate.",
+            stale.len(),
+            root.relative(first)
+        );
+        findings.push(finding_about(
+            root,
+            "package.json",
+            PACKAGES,
             "staleRustPackages",
-            format!(
-                "package.json: {} generated Rust files are missing or out of date, such as {first}: run flatcap generate.",
-                stale.len()
-            ),
+            message,
         ));
     }
+    findings.retain(|finding| wanted(Path::new(&finding.file)));
     let sources: Vec<(usize, PathBuf, usize)> = (0..plan.packages.len())
+        .into_par_iter()
         // A crate of its own with only a library must still not count on the crates of others.
         .filter(|index| {
             let package = &plan.packages[*index];
             package.alone.is_none() || !package.has_other_targets()
         })
-        .flat_map(|index| {
-            rust_files(&plan.packages[index])
+        .flat_map_iter(|index| {
+            rust_files(root.disk, &plan.packages[index])
                 .into_iter()
                 .map(move |(file, depth)| (index, file, depth))
         })
+        .filter(|(_, file, _)| wanted(file))
         .collect();
     findings.par_extend(
         sources
             .par_iter()
+            .with_max_len(4)
             .flat_map_iter(|(index, file, depth)| check_source(&plan, *index, file, *depth)),
     );
     findings
 }
 
-fn whole_file(file: &Path, message_id: &str, message: String) -> Finding {
-    Finding {
-        file: display(file),
-        rule_id: format!("flatcap/{PACKAGES}"),
-        message_id: message_id.to_string(),
-        message,
-        line: 1,
-        column: 1,
-        end_line: 1,
-        end_column: 1,
-        start: 0,
-        end: 0,
-    }
-}
-
 /// The files that `#[path = "…"]` attributes of a source file name, such as its unit tests in `__tests__/`.
-fn included_files(file: &Path) -> Vec<PathBuf> {
+fn included_files(disk: &Disk, file: &Path) -> Vec<PathBuf> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let attribute = RE.get_or_init(|| Regex::new(r#"#\[path\s*=\s*"([^"]+\.rs)"\s*\]"#).unwrap());
     let text = std::fs::read_to_string(file).unwrap_or_default();
@@ -124,40 +117,46 @@ fn included_files(file: &Path) -> Vec<PathBuf> {
     attribute
         .captures_iter(&text)
         .map(|found| resolve(dir, &found[1]))
-        .filter(|path| is_file(path) && file_name(path) != WIRING_FILE)
+        .filter(|path| disk.is_file(path) && file_name(path) != WIRING_FILE)
         .collect()
 }
 
 /// A package's own Rust files, each with how many modules deep it is: the entry file is at 0.
-pub fn rust_files(package: &RustPackage) -> Vec<(PathBuf, usize)> {
-    fn visit(dir: &Path, depth: usize, entry: &Path, out: &mut Vec<(PathBuf, usize)>) {
-        for (name, file_type) in read_dir_sorted(dir) {
-            let path = dir.join(&name);
-            if file_type.is_dir() {
-                let skipped = name.starts_with(['.', '@', '+'])
-                    || matches!(name.as_str(), "__tests__" | "node_modules" | "generated")
-                    || exists(&path.join("package.json"));
+pub fn rust_files(disk: &Disk, package: &RustPackage) -> Vec<(PathBuf, usize)> {
+    fn visit(
+        disk: &Disk,
+        dir: &Path,
+        depth: usize,
+        entry_file: &Path,
+        out: &mut Vec<(PathBuf, usize)>,
+    ) {
+        for entry in disk.list(dir).iter() {
+            let name = &*entry.name;
+            let path = dir.join(name);
+            if entry.kind == Kind::Dir {
+                let skipped = entry.ignored
+                    || name.starts_with(['.', '@', '+'])
+                    || matches!(name, "__tests__" | "node_modules" | "generated")
+                    || disk.has(&path, "package.json");
                 if !skipped {
-                    visit(&path, depth + 1, entry, out);
+                    visit(disk, &path, depth + 1, entry_file, out);
                 }
             } else if name.ends_with(".rs") && !name.starts_with('-') {
-                out.push((
-                    path.clone(),
-                    match path == entry {
-                        true => 0,
-                        false => depth + usize::from(name != "mod.rs"),
-                    },
-                ));
+                let depth = match path == entry_file {
+                    true => 0,
+                    false => depth + usize::from(name != "mod.rs"),
+                };
+                out.push((path, depth));
             }
         }
     }
     let mut out = Vec::new();
     if let Some(entry) = &package.entry {
         let dir = entry.parent().unwrap_or(entry);
-        visit(dir, 0, entry, &mut out);
+        visit(disk, dir, 0, entry, &mut out);
         let mut at = 0;
         while let Some((file, depth)) = out.get(at).cloned() {
-            for path in included_files(&file) {
+            for path in included_files(disk, &file) {
                 if inside(dir, &path) && !out.iter().any(|(known, _)| *known == path) {
                     out.push((path, depth + 1));
                 }

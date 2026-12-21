@@ -1673,3 +1673,37 @@ path = "packages/org/example/bin-src"
   assert.match(srcOnly, /good-plus\/Cargo\.toml: \[lib\] path must be "src\/lib\.rs"/);
   assert.match(srcOnly, /bin-root\/Cargo\.toml: \[\[bin\]\] path must be under "src\/"/);
 });
+
+const launcher = fileURLToPath(new URL("../npm/flatcap/bin/flatcap.js", import.meta.url));
+function launch(env, ...args) {
+  return spawnSync(process.execPath, [launcher, ...args], {
+    encoding: "utf8",
+    env: { ...process.env, ...env },
+  });
+}
+test("the npm launcher passes on arguments, output and the exit status", () => {
+  const env = { FLATCAP_BINARY: binary };
+  const version = launch(env, "--version");
+  assert.match(version.stdout, /^flatcap \d+\.\d+\.\d+\n$/);
+  assert.equal(version.stderr, "");
+  assert.equal(version.status, 0);
+
+  const file = write(app.file("launched.ts"), 'import "./local";');
+  try {
+    const found = launch(env, "check", "--cwd", root, "--format", "json", file);
+    assert.ok(JSON.parse(found.stdout).some((m) => m.ruleId === "flatcap/no-relative-imports"));
+    assert.equal(found.status, 1);
+  } finally {
+    fs.rmSync(file);
+  }
+  assert.equal(launch(env, "check", "--rule", "no-such-rule").status, 2);
+});
+test("the npm launcher explains a binary that cannot run", () => {
+  for (const [name, mode] of [["missing"], ["not-executable", 0o644]]) {
+    const file = path.join(root, name);
+    if (mode !== undefined) fs.writeFileSync(file, "", { mode });
+    const run = launch({ FLATCAP_BINARY: file }, "check");
+    assert.match(run.stderr, /^flatcap: .+/);
+    assert.equal(run.status, 2);
+  }
+});

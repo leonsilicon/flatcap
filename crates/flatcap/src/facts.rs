@@ -8,9 +8,9 @@ use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType};
 use std::path::Path;
 
-#[derive(Debug, Clone)]
-pub struct Spec {
-    pub value: String,
+#[derive(Debug, Clone, Copy)]
+pub struct Spec<'a> {
+    pub value: &'a str,
     pub start: u32,
     pub end: u32,
 }
@@ -23,11 +23,11 @@ pub enum StmtKind {
 }
 
 #[derive(Debug, Clone)]
-pub struct TopStatement {
+pub struct TopStatement<'a> {
     pub kind: StmtKind,
     pub start: u32,
     pub end: u32,
-    pub source: Option<Spec>,
+    pub source: Option<Spec<'a>>,
     pub has_declaration: bool,
     /// `export {}`: the TypeScript module marker, not a public API.
     pub module_marker: bool,
@@ -46,45 +46,45 @@ pub struct ExportNode {
 /// A top-level export that only names a binding: `export { x }`, `export default x`,
 /// `export const y = x.z`, `export type Y = X`.
 #[derive(Debug, Clone)]
-pub struct NamedExport {
-    pub name: String,
+pub struct NamedExport<'a> {
+    pub name: &'a str,
     pub start: u32,
     pub end: u32,
 }
 
 #[derive(Debug, Default)]
-pub struct Facts {
+pub struct Facts<'a> {
     /// Each top-level import binding and its module specifier.
-    pub imported: Vec<(String, String)>,
-    pub named_exports: Vec<NamedExport>,
+    pub imported: Vec<(&'a str, &'a str)>,
+    pub named_exports: Vec<NamedExport<'a>>,
     pub program_start: u32,
     pub program_end: u32,
-    pub specifiers: Vec<Spec>,
+    pub specifiers: Vec<Spec<'a>>,
     pub exports: Vec<ExportNode>,
-    pub statements: Vec<TopStatement>,
+    pub statements: Vec<TopStatement<'a>>,
     pub suppressions: crate::directives::Suppressions,
 }
 
-struct Collector {
-    specifiers: Vec<Spec>,
+struct Collector<'a> {
+    specifiers: Vec<Spec<'a>>,
     exports: Vec<ExportNode>,
 }
 
-fn string_spec(literal: &StringLiteral) -> Spec {
+fn string_spec<'a>(literal: &StringLiteral<'a>) -> Spec<'a> {
     Spec {
-        value: literal.value.to_string(),
+        value: literal.value.as_str(),
         start: literal.span.start,
         end: literal.span.end,
     }
 }
 
-fn expression_spec(expression: &Expression) -> Option<Spec> {
+fn expression_spec<'a>(expression: &Expression<'a>) -> Option<Spec<'a>> {
     match expression {
         Expression::StringLiteral(literal) => Some(string_spec(literal)),
         Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
             let cooked = template.quasis.first()?.value.cooked.as_ref()?;
             Some(Spec {
-                value: cooked.to_string(),
+                value: cooked.as_str(),
                 start: template.span.start,
                 end: template.span.end,
             })
@@ -93,7 +93,7 @@ fn expression_spec(expression: &Expression) -> Option<Spec> {
     }
 }
 
-impl<'a> Visit<'a> for Collector {
+impl<'a> Visit<'a> for Collector<'a> {
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
         self.specifiers.push(string_spec(&it.source));
         walk::walk_import_declaration(self, it);
@@ -187,7 +187,7 @@ impl<'a> Visit<'a> for Collector {
     }
 }
 
-fn top_statement(statement: &Statement) -> TopStatement {
+fn top_statement<'a>(statement: &Statement<'a>) -> TopStatement<'a> {
     let span = statement.span();
     match statement {
         Statement::ExportAllDeclaration(d) => TopStatement {
@@ -203,7 +203,7 @@ fn top_statement(statement: &Statement) -> TopStatement {
             kind: StmtKind::ExportNamed,
             start: span.start,
             end: span.end,
-            source: d.source.as_ref().map(string_spec),
+            source: d.source.as_ref().map(|source| string_spec(source)),
             has_declaration: d.declaration.is_some(),
             module_marker: d.declaration.is_none() && d.source.is_none() && d.specifiers.is_empty(),
             exports_nothing: d.declaration.is_none() && d.specifiers.is_empty(),
@@ -221,28 +221,28 @@ fn top_statement(statement: &Statement) -> TopStatement {
 }
 
 /// The identifier a value expression only names: `x` or `x.y.z`.
-fn expression_root(expression: &Expression) -> Option<String> {
+fn expression_root<'a>(expression: &Expression<'a>) -> Option<&'a str> {
     match expression {
-        Expression::Identifier(id) => Some(id.name.to_string()),
+        Expression::Identifier(id) => Some(id.name.as_str()),
         Expression::StaticMemberExpression(member) => expression_root(&member.object),
         _ => None,
     }
 }
 
 /// The identifier a type name only names: `X` or `X.Y`.
-fn type_name_root(name: &TSTypeName) -> Option<String> {
+fn type_name_root<'a>(name: &TSTypeName<'a>) -> Option<&'a str> {
     match name {
-        TSTypeName::IdentifierReference(id) => Some(id.name.to_string()),
+        TSTypeName::IdentifierReference(id) => Some(id.name.as_str()),
         TSTypeName::QualifiedName(qualified) => type_name_root(&qualified.left),
         _ => None,
     }
 }
 
 /// Import bindings and the exports that only name a binding, from the top-level statements.
-fn bindings(program: &Program) -> (Vec<(String, String)>, Vec<NamedExport>) {
+fn bindings<'a>(program: &Program<'a>) -> (Vec<(&'a str, &'a str)>, Vec<NamedExport<'a>>) {
     let mut imported = Vec::new();
     let mut named = Vec::new();
-    let mut push = |name: Option<String>, span: oxc_span::Span| {
+    let mut push = |name: Option<&'a str>, span: oxc_span::Span| {
         if let Some(name) = name {
             named.push(NamedExport {
                 name,
@@ -255,10 +255,7 @@ fn bindings(program: &Program) -> (Vec<(String, String)>, Vec<NamedExport>) {
         match statement {
             Statement::ImportDeclaration(d) => {
                 for specifier in d.specifiers.iter().flatten() {
-                    imported.push((
-                        specifier.local().name.to_string(),
-                        d.source.value.to_string(),
-                    ));
+                    imported.push((specifier.local().name.as_str(), d.source.value.as_str()));
                 }
             }
             Statement::ExportNamedDeclaration(d) if d.source.is_some() => {}
@@ -266,8 +263,8 @@ fn bindings(program: &Program) -> (Vec<(String, String)>, Vec<NamedExport>) {
                 None => {
                     for specifier in &d.specifiers {
                         let name = match &specifier.local {
-                            ModuleExportName::IdentifierName(id) => Some(id.name.to_string()),
-                            ModuleExportName::IdentifierReference(id) => Some(id.name.to_string()),
+                            ModuleExportName::IdentifierName(id) => Some(id.name.as_str()),
+                            ModuleExportName::IdentifierReference(id) => Some(id.name.as_str()),
                             ModuleExportName::StringLiteral(_) => None,
                         };
                         push(name, specifier.span);
@@ -299,16 +296,15 @@ fn bindings(program: &Program) -> (Vec<(String, String)>, Vec<NamedExport>) {
     (imported, named)
 }
 
-/// Parses `text` and collects its facts. `None` when the file does not parse.
-pub fn parse(path: &Path, text: &str) -> Option<Facts> {
+/// Parses `text` into `allocator` and collects its facts. `None` when the file does not parse.
+pub fn parse<'a>(allocator: &'a Allocator, path: &Path, text: &'a str) -> Option<Facts<'a>> {
     let source_type = SourceType::from_path(path).ok()?;
-    let allocator = Allocator::default();
     // ESTree, which the rules are written against, has no parenthesized expressions.
     let options = ParseOptions {
         preserve_parens: false,
         ..ParseOptions::default()
     };
-    let parsed = Parser::new(&allocator, text, source_type)
+    let parsed = Parser::new(allocator, text, source_type)
         .with_options(options)
         .parse();
     if parsed.panicked || !parsed.diagnostics.is_empty() {
@@ -360,7 +356,8 @@ mod tests {
     use super::*;
 
     fn range(source: &str) -> (u32, u32) {
-        let facts = parse(Path::new("a.ts"), source).unwrap();
+        let allocator = Allocator::default();
+        let facts = parse(&allocator, Path::new("a.ts"), source).unwrap();
         (facts.program_start, facts.program_end)
     }
 
@@ -378,6 +375,6 @@ mod tests {
 
     #[test]
     fn files_that_do_not_parse_are_skipped() {
-        assert!(parse(Path::new("a.ts"), "const = ;").is_none());
+        assert!(parse(&Allocator::default(), Path::new("a.ts"), "const = ;").is_none());
     }
 }

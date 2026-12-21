@@ -1,8 +1,9 @@
 //! Rust package rules, and the workspace scan that `package-manifest` shares between files.
 
+use crate::disk::{Disk, Kind, PackageInfo};
 use crate::paths::*;
-use crate::settings::Settings;
-use crate::workspace::{relative_path, Env, PackageInfo};
+use crate::workspace::{unmarked, Root};
+use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,73 +25,47 @@ pub fn normalize_crate_lib_name(name: &str) -> String {
     name.replace('-', "_")
 }
 
-pub fn read_cargo(file: &Path) -> Option<Table> {
-    let text = std::fs::read_to_string(file).ok()?;
-    text.parse::<Table>().ok()
-}
-
 fn is_skipped_dir_name(name: &str) -> bool {
     SKIP_WALK_DIRS.contains(&name) || (name.starts_with('.') && name != ".")
 }
 
-pub fn has_package_cargo(dir: &Path) -> bool {
-    is_file(&dir.join("Cargo.toml"))
+pub fn has_package_cargo(disk: &Disk, dir: &Path) -> bool {
+    disk.has_file(dir, "Cargo.toml")
 }
 
 /// The entry file of a Rust package's library where flatcap generates the manifests.
-pub fn rust_entry(settings: &Settings, dir: &Path) -> Option<PathBuf> {
-    let entry = normalize_manifest_path(settings.rust_entry_path.as_deref().unwrap_or("+.rs"));
-    Some(dir.join(entry)).filter(|file| is_file(file))
+pub fn rust_entry(root: &Root, dir: &Path) -> Option<PathBuf> {
+    let entry = root.settings.rust_entry_path.as_deref().unwrap_or("+.rs");
+    Some(dir.join(normalize_manifest_path(entry))).filter(|file| root.disk.is_file(file))
 }
 
 /// Whether a package holds Rust code. With `cratesDir` set it says so in package.json, or by its entry
 /// file, and otherwise by its Cargo.toml.
-pub fn is_rust_package(settings: &Settings, info: &PackageInfo) -> bool {
-    has_package_cargo(&info.dir)
-        || (settings.crates_dir.is_some()
-            && (info.field("cargo").is_some() || rust_entry(settings, &info.dir).is_some()))
+pub fn is_rust_package(root: &Root, info: &PackageInfo) -> bool {
+    has_package_cargo(root.disk, &info.dir)
+        || (root.settings.crates_dir.is_some()
+            && (info.field("cargo").is_some() || rust_entry(root, &info.dir).is_some()))
 }
 
-pub fn package_path_key(env: &Env, dir: &Path) -> String {
-    segments(&relative_path(&env.packages, dir)).join("/")
-}
-
-pub fn crate_name_separator(env: &Env) -> &'static str {
-    if env.settings.crate_name_separator.as_deref() == Some("_") {
+pub fn crate_name_separator(root: &Root) -> &'static str {
+    if root.settings.crate_name_separator.as_deref() == Some("_") {
         "_"
     } else {
         "-"
     }
 }
 
-pub fn expected_crate_name(env: &Env, dir: &Path) -> String {
-    let prefix = env
-        .settings
-        .crate_owner_prefix
-        .clone()
-        .unwrap_or_default()
-        .replace('\\', "/");
-    let prefix = prefix.strip_suffix('/').unwrap_or(&prefix).to_string();
-    let mut parts: Vec<String> = segments(&relative_path(&env.packages, dir))
-        .into_iter()
-        .map(|s| s.strip_prefix(['+', '@']).map(str::to_owned).unwrap_or(s))
-        .collect();
-    if !prefix.is_empty() {
-        let prefix_parts: Vec<&str> = prefix.split('/').filter(|s| !s.is_empty()).collect();
-        let head: Vec<&str> = parts
-            .iter()
-            .take(prefix_parts.len())
-            .map(String::as_str)
-            .collect();
-        if head.join("/") == prefix_parts.join("/") {
-            parts = parts.split_off(prefix_parts.len().min(parts.len()));
+pub fn expected_crate_name(root: &Root, dir: &Path) -> String {
+    let path = relative(&root.packages, dir);
+    let mut parts: Vec<&str> = segments(&path).map(unmarked).collect();
+    if let Some(prefix) = &root.settings.crate_owner_prefix {
+        let prefix = prefix.replace('\\', "/");
+        let prefix: Vec<&str> = segments(&prefix).collect();
+        if parts.starts_with(&prefix) {
+            parts.drain(..prefix.len());
         }
     }
-    parts.join(crate_name_separator(env))
-}
-
-fn relative_from_root(env: &Env, target: &Path) -> String {
-    relative_path(&env.root, target).replace('\\', "/")
+    parts.join(crate_name_separator(root))
 }
 
 #[derive(Debug, Clone)]
@@ -115,21 +90,23 @@ pub struct RootCatalog {
     pub keys: HashSet<String>,
     pub entries: HashMap<String, RootEntry>,
     pub workspace_crates: Vec<WorkspaceCrate>,
+    /// `[workspace].exclude`.
+    pub excludes: HashSet<String>,
 }
 
-fn classify_workspace_dependency(env: &Env, key: &str, spec: &Value) -> RootEntry {
+fn classify_workspace_dependency(root: &Root, key: &str, spec: &Value) -> RootEntry {
     let Value::Table(spec) = spec else {
         return RootEntry::Catalog;
     };
     let Some(Value::String(path)) = spec.get("path") else {
         return RootEntry::Catalog;
     };
-    let package_dir = resolve(&env.root, path);
-    let rel = relative_from_root(env, &package_dir);
-    if !inside(&env.packages, &package_dir) {
+    let package_dir = resolve(&root.dir, path);
+    let rel = root.relative(&package_dir);
+    if !inside(&root.packages, &package_dir) {
         return RootEntry::ExternalPath;
     }
-    let expected_name = expected_crate_name(env, &package_dir);
+    let expected_name = expected_crate_name(root, &package_dir);
     let package_rename = spec
         .get("package")
         .and_then(Value::as_str)
@@ -145,11 +122,11 @@ fn classify_workspace_dependency(env: &Env, key: &str, spec: &Value) -> RootEntr
     })
 }
 
-pub fn build_root_workspace_catalog(env: &Env) -> RootCatalog {
-    let root_cargo = read_cargo(&env.root.join("Cargo.toml"));
+pub fn build_root_workspace_catalog(root: &Root) -> RootCatalog {
+    let root_cargo = root.disk.cargo(&root.dir);
     let table = root_cargo
         .as_ref()
-        .and_then(|c| c.get("workspace"))
+        .and_then(|c| c.table.get("workspace"))
         .and_then(Value::as_table)
         .and_then(|w| w.get("dependencies"))
         .and_then(Value::as_table);
@@ -157,18 +134,27 @@ pub fn build_root_workspace_catalog(env: &Env) -> RootCatalog {
     if let Some(table) = table {
         for (key, spec) in table {
             catalog.keys.insert(key.clone());
-            let entry = classify_workspace_dependency(env, key, spec);
+            let entry = classify_workspace_dependency(root, key, spec);
             if let RootEntry::WorkspaceCrate(c) = &entry {
                 catalog.workspace_crates.push(c.clone());
             }
             catalog.entries.insert(key.clone(), entry);
         }
     }
+    let excludes = root_cargo
+        .as_ref()
+        .and_then(|c| c.table.get("workspace"))
+        .and_then(Value::as_table)
+        .and_then(|w| w.get("exclude"));
+    catalog.excludes = workspace_path_list(excludes)
+        .iter()
+        .map(|s| normalize_manifest_path(s))
+        .collect();
     catalog
 }
 
-fn is_rust_flatcap_package(dir: &Path) -> bool {
-    exists(&dir.join("Cargo.toml")) && exists(&dir.join("package.json"))
+fn is_rust_flatcap_package(disk: &Disk, dir: &Path) -> bool {
+    disk.has(dir, "Cargo.toml") && disk.has(dir, "package.json")
 }
 
 fn normalize_manifest_path(value: &str) -> String {
@@ -190,30 +176,14 @@ fn workspace_path_list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn root_workspace_excludes(env: &Env) -> HashSet<String> {
-    let cargo = read_cargo(&env.root.join("Cargo.toml"));
-    let exclude = cargo
-        .as_ref()
-        .and_then(|c| c.get("workspace"))
-        .and_then(Value::as_table)
-        .and_then(|w| w.get("exclude"));
-    workspace_path_list(exclude)
-        .iter()
-        .map(|s| normalize_manifest_path(s))
-        .collect()
-}
-
-fn is_standalone_workspace_package(env: &Env, dir: &Path, cargo: &Table) -> bool {
-    let member = relative_from_root(env, dir);
+fn is_standalone_workspace_package(
+    root: &Root,
+    catalog: &RootCatalog,
+    dir: &Path,
+    cargo: &Table,
+) -> bool {
     cargo.get("workspace").is_some_and(Value::is_table)
-        && root_workspace_excludes(env).contains(&member)
-}
-
-fn workspace_entry_for_member<'a>(
-    catalog: &'a RootCatalog,
-    member: &str,
-) -> Option<&'a WorkspaceCrate> {
-    catalog.workspace_crates.iter().find(|e| e.path == member)
+        && catalog.excludes.contains(&root.relative(dir))
 }
 
 #[derive(Debug, Clone)]
@@ -228,29 +198,42 @@ pub struct CrateIndex {
     pub collisions: HashMap<String, Vec<CrateEntry>>,
 }
 
-pub fn build_crate_index(env: &Env, packages: &[Arc<PackageInfo>]) -> CrateIndex {
+fn crate_entry(root: &Root, info: &Arc<PackageInfo>) -> Option<CrateEntry> {
+    let cargo = root.disk.cargo(&info.dir)?;
+    let crate_name = cargo
+        .table
+        .get("package")?
+        .as_table()?
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| expected_crate_name(root, &info.dir));
+    Some(CrateEntry {
+        info: info.clone(),
+        crate_name,
+    })
+}
+
+pub fn build_crate_index(
+    root: &Root,
+    packages: &[Arc<PackageInfo>],
+    catalog: &RootCatalog,
+) -> CrateIndex {
     let mut out = CrateIndex::default();
-    for info in packages {
-        let cargo_path = info.dir.join("Cargo.toml");
-        if !exists(&cargo_path) {
-            continue;
-        }
-        let Some(cargo) = read_cargo(&cargo_path) else {
-            continue;
-        };
-        let Some(package) = cargo.get("package").and_then(Value::as_table) else {
-            continue;
-        };
-        let name = package
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| expected_crate_name(env, &info.dir));
-        let lib = normalize_crate_lib_name(&name);
-        let entry = CrateEntry {
-            info: info.clone(),
-            crate_name: name,
-        };
+    let entries: Vec<CrateEntry> = packages
+        .par_iter()
+        .filter_map(|info| crate_entry(root, info))
+        .collect();
+    let found: HashSet<&Path> = packages.iter().map(|info| info.dir.as_path()).collect();
+    // The root manifest may name a crate that Git ignores, such as a generated one.
+    let named = catalog
+        .workspace_crates
+        .iter()
+        .filter(|entry| !found.contains(entry.package_dir.as_path()))
+        .filter(|entry| is_rust_flatcap_package(root.disk, &entry.package_dir))
+        .filter_map(|entry| crate_entry(root, &root.disk.package(&entry.package_dir)));
+    for entry in entries.into_iter().chain(named) {
+        let lib = normalize_crate_lib_name(&entry.crate_name);
         out.index.insert(lib.clone(), entry.clone());
         out.collisions.entry(lib).or_default().push(entry);
     }
@@ -258,39 +241,38 @@ pub fn build_crate_index(env: &Env, packages: &[Arc<PackageInfo>]) -> CrateIndex
 }
 
 fn crate_restriction(
-    env: &Env,
+    root: &Root,
     importer_dir: &Path,
     crate_name: &str,
     crates: &CrateIndex,
 ) -> Option<String> {
     let lib = normalize_crate_lib_name(crate_name);
     let target = crates.index.get(&lib)?;
-    let parent = protected_parent(env, &env.info(importer_dir), &target.info)?;
+    let parent = protected_parent(root, &root.disk.package(importer_dir), &target.info)?;
     Some(format!(
         "rust dependency {crate_name} is protected to {parent} and its descendants"
     ))
 }
 
 /// The package that a `_` folder protects `target` to, when `importer` is not inside it.
-pub fn protected_parent(env: &Env, importer: &PackageInfo, target: &PackageInfo) -> Option<String> {
+pub fn protected_parent(
+    root: &Root,
+    importer: &PackageInfo,
+    target: &PackageInfo,
+) -> Option<String> {
     let target_name = target.name.as_deref()?;
-    let scope = env.scope.clone();
     let after = &target_name[target_name.find('/').map(|i| i + 1).unwrap_or(0)..];
     let parts: Vec<&str> = after.split('.').collect();
     for index in 0..parts.len() {
         if !parts[index].starts_with('_') {
             continue;
         }
-        let parent = format!("{scope}/{}", parts[..index].join("."));
+        let parent = format!("{}{}", root.scope_prefix, parts[..index].join("."));
         let allowed = importer
             .name
             .as_deref()
             .is_some_and(|n| n == parent || n.starts_with(&format!("{parent}.")));
-        let detached = inside(&env.packages, &importer.dir)
-            && segments(&relative_path(&env.packages, &importer.dir))
-                .iter()
-                .any(|s| s.starts_with('+'));
-        if detached || !allowed {
+        if root.detached(&importer.dir) || !allowed {
             return Some(parent);
         }
     }
@@ -417,42 +399,42 @@ fn is_root_rust_skipped_dir(name: &str) -> bool {
     ROOT_RUST_SKIP_DIRS.contains(&name) || name.starts_with('.') || name.starts_with('@')
 }
 
-fn dir_contains_rs_files(dir: &Path) -> bool {
-    for (name, file_type) in read_dir_sorted(dir) {
-        if file_type.is_dir() {
-            if is_root_rust_skipped_dir(&name) {
-                continue;
-            }
-            let child = dir.join(&name);
-            if exists(&child.join("package.json")) || exists(&child.join("Cargo.toml")) {
-                continue;
-            }
-            if dir_contains_rs_files(&child) {
-                return true;
-            }
-        } else if name.ends_with(".rs") {
-            return true;
+/// Whether a directory is a package of its own, which its parent's layout does not cover.
+fn is_nested_package(disk: &Disk, dir: &Path) -> bool {
+    disk.has(dir, "package.json") || disk.has(dir, "Cargo.toml")
+}
+
+fn dir_contains_rs_files(disk: &Disk, dir: &Path) -> bool {
+    disk.list(dir).iter().any(|entry| {
+        if entry.kind != Kind::Dir {
+            return entry.name.ends_with(".rs");
         }
-    }
-    false
+        if entry.ignored || is_root_rust_skipped_dir(&entry.name) {
+            return false;
+        }
+        let child = dir.join(&*entry.name);
+        !is_nested_package(disk, &child) && dir_contains_rs_files(disk, &child)
+    })
 }
 
 fn scan_flat_rust_dir(
+    disk: &Disk,
     dir: &Path,
     source_dir: &str,
     allow_subfolders: bool,
     problems: &mut Vec<String>,
 ) -> Option<bool> {
     let target_dir = dir.join(source_dir);
-    if !exists(&target_dir) {
+    if !disk.exists(&target_dir) {
         problems.push(format!(
             "rust package must have a flat {source_dir}/ directory"
         ));
         return None;
     }
     let mut flat = true;
-    for (name, file_type) in read_dir_sorted(&target_dir) {
-        if file_type.is_dir() {
+    for entry in disk.list(&target_dir).iter() {
+        let name = &*entry.name;
+        if entry.kind == Kind::Dir {
             flat = false;
             if !allow_subfolders {
                 problems.push(format!(
@@ -469,24 +451,23 @@ fn scan_flat_rust_dir(
 }
 
 fn scan_root_rust_dir(
+    disk: &Disk,
     dir: &Path,
     cargo: &Table,
     allow_subfolders: bool,
     problems: &mut Vec<String>,
 ) -> bool {
-    if exists(&dir.join("src")) && !has_declared_target_under_src(cargo) {
+    if disk.has(dir, "src") && !has_declared_target_under_src(cargo) {
         problems.push("remove src/; Rust sources live at the package root".to_string());
     }
     let mut flat = true;
-    for (name, file_type) in read_dir_sorted(dir) {
-        if !file_type.is_dir() || name == "src" || is_root_rust_skipped_dir(&name) {
+    for entry in disk.list(dir).dirs() {
+        let name = &*entry.name;
+        if entry.ignored || name == "src" || is_root_rust_skipped_dir(name) {
             continue;
         }
-        let child = dir.join(&name);
-        if exists(&child.join("package.json")) || exists(&child.join("Cargo.toml")) {
-            continue;
-        }
-        if dir_contains_rs_files(&child) {
+        let child = dir.join(name);
+        if !is_nested_package(disk, &child) && dir_contains_rs_files(disk, &child) {
             flat = false;
             if !allow_subfolders {
                 problems.push(format!(
@@ -499,6 +480,7 @@ fn scan_root_rust_dir(
 }
 
 fn scan_src_rust(
+    disk: &Disk,
     dir: &Path,
     cargo: &Table,
     cargo_rel: &str,
@@ -510,20 +492,22 @@ fn scan_src_rust(
     let bin_paths = declared_bin_paths(cargo);
 
     if let Some(lib_path) = declared_lib_path(cargo) {
-        if !is_file(&dir.join(&lib_path)) {
+        if !disk.is_file(&dir.join(&lib_path)) {
             problems.push(format!(
                 "{cargo_rel}: declared [lib] path does not exist: {lib_path}"
             ));
         }
         let source_dir = parent_dir(&lib_path);
         if source_dir.is_empty() {
-            let flat = scan_root_rust_dir(dir, cargo, allow_subfolders, problems);
+            let flat = scan_root_rust_dir(disk, dir, cargo, allow_subfolders, problems);
             if allow_subfolders && flat {
                 problems.push(format!(
                     "remove {path_key} from allowRustSrcSubfolders; rust sources are already flat"
                 ));
             }
-        } else if let Some(flat) = scan_flat_rust_dir(dir, source_dir, allow_subfolders, problems) {
+        } else if let Some(flat) =
+            scan_flat_rust_dir(disk, dir, source_dir, allow_subfolders, problems)
+        {
             if allow_subfolders && flat {
                 problems.push(format!(
                     "remove {path_key} from allowRustSrcSubfolders; {source_dir}/ is already flat"
@@ -531,7 +515,7 @@ fn scan_src_rust(
             }
         }
         for bin_path in &bin_paths {
-            if !is_file(&dir.join(bin_path)) {
+            if !disk.is_file(&dir.join(bin_path)) {
                 problems.push(format!(
                     "{cargo_rel}: declared [[bin]] path does not exist: {bin_path}"
                 ));
@@ -547,14 +531,14 @@ fn scan_src_rust(
         && bin_paths
             .iter()
             .all(|p| p != "src" && !p.starts_with("src/"))
-        && !is_file(&dir.join("src/lib.rs"))
-        && !is_file(&dir.join("src/main.rs"))
-        && !exists(&dir.join("src/bin"));
+        && !disk.is_file(&dir.join("src/lib.rs"))
+        && !disk.is_file(&dir.join("src/main.rs"))
+        && !disk.exists(&dir.join("src/bin"));
 
     if custom_bin_only {
         let mut source_dirs: Vec<&str> = Vec::new();
         for bin_path in &bin_paths {
-            if !is_file(&dir.join(bin_path)) {
+            if !disk.is_file(&dir.join(bin_path)) {
                 problems.push(format!(
                     "{cargo_rel}: declared [[bin]] path does not exist: {bin_path}"
                 ));
@@ -569,11 +553,11 @@ fn scan_src_rust(
         for source_dir in &source_dirs {
             if source_dir.is_empty() {
                 any_checked = true;
-                if !scan_root_rust_dir(dir, cargo, allow_subfolders, problems) {
+                if !scan_root_rust_dir(disk, dir, cargo, allow_subfolders, problems) {
                     all_flat = false;
                 }
             } else if let Some(flat) =
-                scan_flat_rust_dir(dir, source_dir, allow_subfolders, problems)
+                scan_flat_rust_dir(disk, dir, source_dir, allow_subfolders, problems)
             {
                 any_checked = true;
                 if !flat {
@@ -595,7 +579,7 @@ fn scan_src_rust(
         return;
     }
 
-    if let Some(flat) = scan_flat_rust_dir(dir, "src", allow_subfolders, problems) {
+    if let Some(flat) = scan_flat_rust_dir(disk, dir, "src", allow_subfolders, problems) {
         if allow_subfolders && flat {
             problems.push(format!(
                 "remove {path_key} from allowRustSrcSubfolders; src/ is already flat"
@@ -603,7 +587,7 @@ fn scan_src_rust(
         }
     }
     for bin_path in &bin_paths {
-        if !is_file(&dir.join(bin_path)) {
+        if !disk.is_file(&dir.join(bin_path)) {
             problems.push(format!(
                 "{cargo_rel}: declared [[bin]] path does not exist: {bin_path}"
             ));
@@ -612,13 +596,14 @@ fn scan_src_rust(
 }
 
 fn check_rust_entry_path(
-    env: &Env,
+    root: &Root,
     dir: &Path,
     cargo: &Table,
     cargo_rel: &str,
     problems: &mut Vec<String>,
 ) {
-    let Some(raw_expected) = env.settings.rust_entry_path.as_deref() else {
+    let disk = root.disk;
+    let Some(raw_expected) = root.settings.rust_entry_path.as_deref() else {
         return;
     };
     let expected = normalize_manifest_path(raw_expected);
@@ -629,8 +614,8 @@ fn check_rust_entry_path(
     let bin_tables = declared_bin_tables(cargo);
     let has_lib_target = has_lib_table
         || bin_tables.is_empty()
-        || is_file(&dir.join("src/lib.rs"))
-        || is_file(&dir.join(&expected));
+        || disk.is_file(&dir.join("src/lib.rs"))
+        || disk.is_file(&dir.join(&expected));
     if has_lib_target {
         let effective = declared_lib_path(cargo).unwrap_or_else(|| "src/lib.rs".to_string());
         if effective != expected {
@@ -662,7 +647,7 @@ fn check_rust_entry_path(
             }
         }
         if expected_dir.is_empty()
-            && exists(&dir.join("src"))
+            && disk.exists(&dir.join("src"))
             && !problems
                 .iter()
                 .any(|p| p.contains("remove src/; Rust sources live at the package root"))
@@ -689,23 +674,31 @@ fn collect_dependency_tables<'a>(value: &'a Table, out: &mut Vec<&'a Value>) {
 
 /// Where a Rust package may keep its files.
 fn layout_problems(
-    env: &Env,
+    root: &Root,
     dir: &Path,
     cargo: &Table,
     cargo_rel: &str,
     problems: &mut Vec<String>,
 ) {
-    let path_key = package_path_key(env, dir);
-    let allow_subfolders = env.settings.allow_rust_src_subfolders.contains(&path_key);
-    scan_src_rust(dir, cargo, cargo_rel, &path_key, allow_subfolders, problems);
-    check_rust_entry_path(env, dir, cargo, cargo_rel, problems);
+    let disk = root.disk;
+    let path_key = relative(&root.packages, dir);
+    let allow_subfolders = root.settings.allow_rust_src_subfolders.contains(&path_key);
+    scan_src_rust(
+        disk,
+        dir,
+        cargo,
+        cargo_rel,
+        &path_key,
+        allow_subfolders,
+        problems,
+    );
+    check_rust_entry_path(root, dir, cargo, cargo_rel, problems);
 
-    let build_rs = dir.join("build.rs");
-    if exists(&build_rs) && !is_file(&build_rs) {
+    if disk.has(dir, "build.rs") && !disk.has_file(dir, "build.rs") {
         problems.push("build.rs must be a file beside Cargo.toml".to_string());
     }
     for name in FORBIDDEN_PACKAGE_DIRS {
-        if exists(&dir.join(name)) {
+        if disk.has(dir, name) {
             problems.push(format!(
                 "remove forbidden Rust layout directory {name}/ from the package"
             ));
@@ -715,22 +708,17 @@ fn layout_problems(
 
 /// The layout checks of a package whose Cargo.toml flatcap generates. `crates.rs` checks the rest of its
 /// `cargo` field.
-fn generated_layout_problems(env: &Env, info: &PackageInfo, problems: &mut Vec<String>) {
+fn generated_layout_problems(root: &Root, info: &PackageInfo, problems: &mut Vec<String>) {
     let mut cargo = Table::new();
-    let target_paths = |key: &str| -> Vec<Value> {
+    for key in ["bin", "test", "bench", "example"] {
         let targets = info.field("cargo").and_then(|cargo| cargo.get(key));
-        let targets = match targets {
-            Some(serde_json::Value::Array(items)) => items.as_slice(),
-            _ => &[],
-        };
-        targets
-            .iter()
+        let targets: Vec<Value> = targets
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
             .filter_map(|target| target.get("path")?.as_str())
             .map(|path| Value::Table(Table::from_iter([("path".to_string(), Value::from(path))])))
-            .collect()
-    };
-    for key in ["bin", "test", "bench", "example"] {
-        let targets = target_paths(key);
+            .collect();
         if !targets.is_empty() {
             cargo.insert(key.to_string(), Value::Array(targets));
         }
@@ -738,39 +726,41 @@ fn generated_layout_problems(env: &Env, info: &PackageInfo, problems: &mut Vec<S
     let stated = info
         .field("cargo")
         .and_then(|cargo| cargo.get("lib")?.get("path")?.as_str());
-    let entry = rust_entry(env.settings, &info.dir).map(|file| relative_path(&info.dir, &file));
+    let entry = rust_entry(root, &info.dir).map(|file| relative(&info.dir, &file));
     if let Some(path) = stated.map(str::to_owned).or(entry) {
         let lib = Table::from_iter([("path".to_string(), Value::from(path))]);
         cargo.insert("lib".to_string(), Value::Table(lib));
     } else if !cargo.contains_key("bin") {
-        let entry = env.settings.rust_entry_path.as_deref().unwrap_or("+.rs");
+        let entry = root.settings.rust_entry_path.as_deref().unwrap_or("+.rs");
         problems.push(format!(
             "a Rust package needs a library at {entry} or a cargo.bin"
         ));
         return;
     }
-    layout_problems(env, &info.dir, &cargo, "package.json", problems);
+    layout_problems(root, &info.dir, &cargo, "package.json", problems);
 }
 
 pub fn rust_package_problems(
-    env: &Env,
+    root: &Root,
     info: &PackageInfo,
     crates: &CrateIndex,
-    root: &RootCatalog,
+    catalog: &RootCatalog,
 ) -> Vec<String> {
+    let disk = root.disk;
     let mut problems = Vec::new();
     let cargo_path = info.dir.join("Cargo.toml");
-    if !exists(&cargo_path) {
-        if is_rust_package(env.settings, info) {
-            generated_layout_problems(env, info, &mut problems);
+    if !disk.exists(&cargo_path) {
+        if is_rust_package(root, info) {
+            generated_layout_problems(root, info, &mut problems);
         }
         return problems;
     }
-    let cargo_rel = relative_path(&env.root, &cargo_path).replace('\\', "/");
-    let Some(cargo) = read_cargo(&cargo_path) else {
+    let cargo_rel = root.relative(&cargo_path);
+    let Some(cargo) = disk.cargo(&info.dir) else {
         problems.push(format!("{cargo_rel}: invalid Cargo.toml"));
         return problems;
     };
+    let cargo = &cargo.table;
     let Some(package) = cargo.get("package").filter(|v| truthy_toml(v)) else {
         problems.push(format!(
             "{cargo_rel}: package Cargo.toml must declare [package]"
@@ -781,7 +771,7 @@ pub fn rust_package_problems(
     let package_name = package_table
         .and_then(|t| t.get("name"))
         .and_then(Value::as_str);
-    let expected_name = expected_crate_name(env, &info.dir);
+    let expected_name = expected_crate_name(root, &info.dir);
     if package_name != Some(expected_name.as_str()) {
         problems.push(format!(
             "{cargo_rel}: [package] name must be {expected_name} (crateOwnerPrefix applies to the path)"
@@ -806,19 +796,20 @@ pub fn rust_package_problems(
                 }
                 problems.push(format!(
                     "{cargo_rel}: crate library name collides with {}",
-                    relative_path(&env.root, &other.info.dir.join("Cargo.toml")).replace('\\', "/")
+                    root.relative(&other.info.dir.join("Cargo.toml"))
                 ));
             }
         }
     }
 
-    layout_problems(env, &info.dir, &cargo, &cargo_rel, &mut problems);
+    layout_problems(root, &info.dir, cargo, &cargo_rel, &mut problems);
 
     let tests_dir = info.dir.join("__tests__");
-    let declared = declared_test_bench_paths(&cargo);
-    if exists(&tests_dir) {
-        for (name, file_type) in read_dir_sorted(&tests_dir) {
-            if file_type.is_dir() || !name.ends_with(".rs") {
+    let declared = declared_test_bench_paths(cargo);
+    if disk.exists(&tests_dir) {
+        for entry in disk.list(&tests_dir).iter() {
+            let name = &*entry.name;
+            if entry.kind == Kind::Dir || !name.ends_with(".rs") {
                 continue;
             }
             let rel = format!("__tests__/{name}");
@@ -835,7 +826,7 @@ pub fn rust_package_problems(
                 ));
                 continue;
             }
-            if !is_file(&info.dir.join(rel)) {
+            if !disk.is_file(&resolve(&info.dir, rel)) {
                 problems.push(format!(
                     "{cargo_rel}: declared Rust path does not exist: {rel}"
                 ));
@@ -851,9 +842,9 @@ pub fn rust_package_problems(
         }
     }
 
-    let standalone = is_standalone_workspace_package(env, &info.dir, &cargo);
+    let standalone = is_standalone_workspace_package(root, catalog, &info.dir, cargo);
     let mut tables = Vec::new();
-    collect_dependency_tables(&cargo, &mut tables);
+    collect_dependency_tables(cargo, &mut tables);
     for table in tables {
         let Value::Table(table) = table else { continue };
         for (dep_name, spec) in table {
@@ -878,16 +869,16 @@ pub fn rust_package_problems(
                 }
                 continue;
             }
-            if !root.keys.contains(dep_name) {
+            if !catalog.keys.contains(dep_name) {
                 problems.push(format!(
                     "{cargo_rel}: workspace dependency {dep_name} is missing from root [workspace.dependencies]"
                 ));
                 continue;
             }
-            let Some(RootEntry::WorkspaceCrate(entry)) = root.entries.get(dep_name) else {
+            let Some(RootEntry::WorkspaceCrate(entry)) = catalog.entries.get(dep_name) else {
                 continue;
             };
-            if let Some(violation) = crate_restriction(env, &info.dir, &entry.crate_name, crates) {
+            if let Some(violation) = crate_restriction(root, &info.dir, &entry.crate_name, crates) {
                 problems.push(format!("{cargo_rel}: {violation}"));
             }
             if !crates
@@ -914,71 +905,68 @@ fn truthy_toml(value: &Value) -> bool {
     }
 }
 
-pub fn walk_stray_package_cargo(env: &Env) -> Vec<String> {
-    let mut problems = Vec::new();
-    fn visit(env: &Env, dir: &Path, problems: &mut Vec<String>) {
-        for (name, file_type) in read_dir_sorted(dir) {
-            if !file_type.is_dir() || is_skipped_dir_name(&name) {
-                continue;
+/// Cargo packages under packagesDir with no package.json beside them.
+fn stray_cargo_packages(root: &Root) -> Vec<String> {
+    fn visit(root: &Root, dir: &Path, problems: &mut Vec<String>) {
+        let listing = root.disk.list(dir);
+        for entry in listing.dirs() {
+            if !entry.ignored && !is_skipped_dir_name(&entry.name) {
+                visit(root, &dir.join(&*entry.name), problems);
             }
-            visit(env, &dir.join(name), problems);
         }
-        let cargo_path = dir.join("Cargo.toml");
-        if !exists(&cargo_path) {
-            return;
-        }
-        let Some(cargo) = read_cargo(&cargo_path) else {
-            return;
-        };
-        if !cargo.get("package").is_some_and(truthy_toml) {
-            return;
-        }
-        if !exists(&dir.join("package.json")) {
+        if listing.get("Cargo.toml").is_some()
+            && !root.disk.has(dir, "package.json")
+            && root
+                .disk
+                .cargo(dir)
+                .is_some_and(|cargo| cargo.table.get("package").is_some_and(truthy_toml))
+        {
             problems.push(format!(
                 "{}: Cargo.toml with [package] must sit beside package.json",
-                relative_path(&env.root, &cargo_path).replace('\\', "/")
+                root.relative(&dir.join("Cargo.toml"))
             ));
         }
     }
-    visit(env, &env.packages, &mut problems);
+    let mut problems = Vec::new();
+    visit(root, &root.packages, &mut problems);
     problems
 }
 
-pub fn rust_workspace_problems(
-    env: &Env,
+fn rust_workspace_problems(
+    root: &Root,
     rust_packages: &[Arc<PackageInfo>],
-    root: &RootCatalog,
+    catalog: &RootCatalog,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     if rust_packages.is_empty() {
         return problems;
     }
-    let root_cargo = read_cargo(&env.root.join("Cargo.toml"));
+    let root_cargo = root.disk.cargo(&root.dir);
     let workspace = root_cargo
         .as_ref()
-        .and_then(|c| c.get("workspace"))
+        .and_then(|c| c.table.get("workspace"))
         .filter(|v| truthy_toml(v));
     let Some(workspace) = workspace else {
         problems.push("Cargo.toml: add [workspace] listing every Rust package".to_string());
         return problems;
     };
-    let members: HashSet<String> = match workspace.as_table().and_then(|w| w.get("members")) {
-        Some(Value::Array(items)) => items
+    let members: HashSet<String> =
+        workspace_path_list(workspace.as_table().and_then(|w| w.get("members")))
             .iter()
-            .filter_map(|v| v.as_str())
             .map(|m| m.replace('\\', "/"))
-            .collect(),
-        Some(Value::String(s)) => [s.replace('\\', "/")].into_iter().collect(),
-        _ => HashSet::new(),
-    };
-    let excludes = root_workspace_excludes(env);
+            .collect();
+    let entries: HashSet<&str> = catalog
+        .workspace_crates
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
     for info in rust_packages {
-        let member = relative_from_root(env, &info.dir);
-        let own_cargo = read_cargo(&info.dir.join("Cargo.toml"));
-        let has_workspace = own_cargo
-            .as_ref()
-            .is_some_and(|c| c.get("workspace").is_some_and(Value::is_table));
-        let excluded = excludes.contains(&member);
+        let member = root.relative(&info.dir);
+        let has_workspace = root
+            .disk
+            .cargo(&info.dir)
+            .is_some_and(|c| c.table.get("workspace").is_some_and(Value::is_table));
+        let excluded = catalog.excludes.contains(&member);
         if has_workspace && excluded {
             continue;
         }
@@ -999,14 +987,14 @@ pub fn rust_workspace_problems(
                 "Cargo.toml: [workspace].members must include {member}"
             ));
         }
-        if workspace_entry_for_member(root, &member).is_none() {
+        if !entries.contains(member.as_str()) {
             problems.push(format!(
                 "Cargo.toml: [workspace.dependencies] must include path = \"{member}\" for the Rust package"
             ));
         }
     }
-    for entry in &root.workspace_crates {
-        if !is_rust_flatcap_package(&entry.package_dir) {
+    for entry in &catalog.workspace_crates {
+        if !is_rust_flatcap_package(root.disk, &entry.package_dir) {
             problems.push(format!(
                 "Cargo.toml: [workspace.dependencies].{} must point at a Rust Flatcap package ({})",
                 entry.key, entry.path
@@ -1024,57 +1012,68 @@ pub fn rust_workspace_problems(
     problems
 }
 
-/// The whole-workspace facts a package check compares against, collected once per run and root.
+/// The whole-workspace facts that package checks compare against.
 pub struct Scan {
     pub packages: Vec<Arc<PackageInfo>>,
     pub root_catalog: RootCatalog,
     pub crate_catalog: CrateIndex,
-    pub workspace_problems: Vec<String>,
-    pub stray_problems: Vec<String>,
+    /// What is wrong with the workspace's Cargo.toml and its Cargo packages as a whole.
+    pub problems: Vec<String>,
 }
 
-pub fn all_packages(env: &Env) -> Vec<Arc<PackageInfo>> {
-    let mut result = Vec::new();
-    fn visit(env: &Env, dir: &Path, result: &mut Vec<Arc<PackageInfo>>) {
-        if exists(&dir.join("package.json")) {
-            result.push(env.info(dir));
+/// Whether packages are looked for in a directory of this name: not in build output, `generated/`, asset
+/// trees or a package's `+/` exports.
+fn holds_packages(name: &str) -> bool {
+    !matches!(
+        name,
+        "node_modules" | "dist" | "build" | "coverage" | "+" | "generated"
+    ) && !name.starts_with(['.', '@'])
+}
+
+/// The packages in `dir` and below it, for a `dir` in packagesDir. Symlinks and ignored directories are
+/// not entered.
+pub fn packages_below(root: &Root, dir: &Path) -> Vec<Arc<PackageInfo>> {
+    fn visit(disk: &Disk, dir: &Path, result: &mut Vec<Arc<PackageInfo>>) {
+        let listing = disk.list(dir);
+        if listing.get("package.json").is_some() {
+            result.push(disk.package(dir));
         }
-        for (name, file_type) in read_dir_sorted(dir) {
-            // Do not traverse symlinks, generated output, fixtures, or package asset trees.
-            if file_type.is_dir()
-                && ![
-                    "node_modules",
-                    "dist",
-                    "build",
-                    "coverage",
-                    "+",
-                    "generated",
-                ]
-                .contains(&name.as_str())
-                && !name.starts_with(['.', '@'])
-            {
-                visit(env, &dir.join(name), result);
+        for entry in listing.dirs() {
+            if !entry.ignored && holds_packages(&entry.name) {
+                visit(disk, &dir.join(&*entry.name), result);
             }
         }
     }
-    visit(env, &env.packages, &mut result);
+    let mut result = Vec::new();
+    if inside(&root.packages, dir) && segments(&relative(&root.packages, dir)).all(holds_packages) {
+        visit(root.disk, dir, &mut result);
+    }
     result
 }
 
-pub fn collect_scan(env: &Env) -> Scan {
-    let packages = all_packages(env);
-    let root_catalog = build_root_workspace_catalog(env);
-    let crate_catalog = build_crate_index(env, &packages);
-    let rust_packages: Vec<Arc<PackageInfo>> = packages
-        .iter()
-        .filter(|p| has_package_cargo(&p.dir))
-        .cloned()
-        .collect();
+/// Collects the facts of a workspace whose packagesDir has been walked.
+pub fn collect_scan(root: &Root) -> Scan {
+    let (packages, root_catalog) = rayon::join(
+        || packages_below(root, &root.packages),
+        || build_root_workspace_catalog(root),
+    );
+    let of_workspace = || {
+        let rust_packages: Vec<Arc<PackageInfo>> = packages
+            .iter()
+            .filter(|p| has_package_cargo(root.disk, &p.dir))
+            .cloned()
+            .collect();
+        rust_workspace_problems(root, &rust_packages, &root_catalog)
+    };
+    let (crate_catalog, (mut problems, stray)) = rayon::join(
+        || build_crate_index(root, &packages, &root_catalog),
+        || rayon::join(of_workspace, || stray_cargo_packages(root)),
+    );
+    problems.extend(stray);
     Scan {
-        workspace_problems: rust_workspace_problems(env, &rust_packages, &root_catalog),
-        stray_problems: walk_stray_package_cargo(env),
         packages,
         root_catalog,
         crate_catalog,
+        problems,
     }
 }

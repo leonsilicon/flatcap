@@ -264,6 +264,43 @@ fn a_package_that_has_to_be_a_crate_keeps_its_code() {
 }
 
 #[test]
+fn generated_files_that_git_ignores_are_kept_up_to_date() {
+    let dir = workspace();
+    let root = dir.path();
+    write(
+        root,
+        ".gitignore",
+        "/crates/\n-packages.rs\n/packages/org/example/ignored/\n",
+    );
+    // Git leaves this package out, so it is no part of the workspace.
+    package(root, "ignored", json!({}), &[("+.rs", "")]);
+    generate(root);
+    assert!(!crates(root).contains(&"org-example-ignored".to_string()));
+    assert_eq!(flatcap(root, &["generate", "--check"]).0, 0);
+    let wiring = root.join("packages/org/example/frame/-packages.rs");
+    let expected = fs::read_to_string(&wiring).unwrap();
+    fs::write(&wiring, expected.replace("menu", "menus")).unwrap();
+    let (status, stale, _) = flatcap(root, &["generate", "--check"]);
+    assert_eq!(
+        (status, stale.trim()),
+        (1, "packages/org/example/frame/-packages.rs")
+    );
+    let found = flatcap(
+        root,
+        &["check", "--rule", "rust-packages", "--format", "json"],
+    )
+    .1;
+    assert!(found.contains("staleRustPackages"), "{found}");
+
+    // A package that is gone takes its crate and its wiring with it.
+    fs::remove_dir_all(root.join("packages/org/example/app")).unwrap();
+    generate(root);
+    assert_eq!(fs::read_to_string(&wiring).unwrap(), expected);
+    assert!(!root.join("crates/org-example-app").exists());
+    assert_eq!(flatcap(root, &["generate", "--check"]).0, 0);
+}
+
+#[test]
 fn rustfmt_reaches_shared_packages_and_leaves_generated_files_alone() {
     let dir = workspace();
     let root = dir.path();
