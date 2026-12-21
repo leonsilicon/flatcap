@@ -2,7 +2,7 @@
 
 Checks a [Flatcap](https://github.com/leonsilicon/flatcap) monorepo: package layout, names, manifests, imports,
 entrypoints and Rust packages, in one native, parallel pass. A Rust binary built on the [oxc](https://oxc.rs)
-parser, so a whole monorepo is checked in about a second.
+parser: a monorepo of 3,400 source files and 875 Rust crates takes about a second of processor time, spread over every core.
 
 ```sh
 npm install --save-dev flatcap
@@ -60,9 +60,12 @@ Run it from a task, a Git hook or CI; in a Vite+ workspace, add it to the task t
 | `--no-tests`                 | For the Rust name-resolution rules, leave out test, bench and example targets and `#[cfg(test)]` code. |
 | `--list-files`               | Print the files that would be checked and exit.                                              |
 
-Files are found with `.gitignore` honoured; `node_modules` and `.git` are skipped. Each directory given (the working
-directory by default) is also checked as a whole: its package manifests, including packages with no code, and the
-files outside any package. A finding about a manifest, a `Cargo.toml` or a stray file is reported once, at that file.
+Files are found with `.gitignore` honoured, from the workspace root down; `node_modules` and `.git` are skipped, and
+packages in gitignored directories are not looked for. Each directory given (the working directory by default) is also
+checked as a whole: the manifests of every package in it, including packages with no code. Checking the workspace root,
+or a file directly in it, adds what concerns the whole workspace: files outside any package, duplicate package names and
+the root `Cargo.toml`. File names are case-sensitive on every platform, so that what passes on macOS passes on Linux.
+A file that cannot be read or parsed is named on standard error and skipped. A finding about a manifest, a `Cargo.toml` or a stray file is reported once, at that file.
 Findings in code are suppressed with `// oxlint-disable…` or `// eslint-disable…` comments (block,
 `-line`, `-next-line`), as in Oxlint: `// oxlint-disable-next-line flatcap/no-relative-imports -- reason`.
 
@@ -153,8 +156,10 @@ do not use `tests/`, `benches/`, `examples/` or `crates/` directories. `package-
 
 ### Rust name resolution
 
-Errors that otherwise cost a full Cargo build each, found in about a second on a 600-crate workspace. Each target of
-each workspace member is read with `syn`, from its root through its `mod` declarations.
+Errors that otherwise cost a full Cargo build each, found with about half a second of processor time on an 875-crate
+workspace, spread over every core. Each target of each workspace member is read from its root through its `mod`
+declarations. A quick look at the tokens clears the targets that certainly have nothing to report; the others are parsed
+in full with `syn`, which alone decides.
 
 | Rule                                      | Finds                                                                                         |
 | ----------------------------------------- | --------------------------------------------------------------------------------------------- |

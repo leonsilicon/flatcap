@@ -1,18 +1,15 @@
 //! The repository-level checks of `no-unpackaged-files` and `component-packages`.
 
+use crate::disk::{Disk, Kind};
 use crate::paths::*;
-use crate::workspace::{relative_path, Env};
-use std::collections::HashMap;
+use crate::tracked::tracked_files;
+use crate::workspace::Root;
+use rayon::prelude::*;
 use std::path::Path;
-use std::process::Command;
 
 const SKIPPED_DIRECTORIES: [&str; 4] = ["node_modules", "dist", "build", "coverage"];
 
-fn real(path: &Path) -> std::path::PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| normalize(path))
-}
-
-fn trim_slashes(value: &str) -> String {
+pub fn trim_slashes(value: &str) -> String {
     let mut s = value;
     while let Some(rest) = s.strip_prefix("./") {
         s = rest;
@@ -20,202 +17,147 @@ fn trim_slashes(value: &str) -> String {
     s.trim_end_matches('/').to_string()
 }
 
-/// Tracked files below `directories` (relative to the root), as root-relative POSIX paths. Uses
-/// `git ls-files --cached` when the root is itself a Git repository root, else walks the file system.
-pub fn repository_files(env: &Env, directories: &[String]) -> Vec<String> {
-    let mut existing: Vec<String> = Vec::new();
-    for dir in directories {
-        if !existing.contains(dir) && exists(&env.root.join(dir)) {
-            existing.push(dir.clone());
+/// The repository's files, as sorted paths relative to the root: those Git tracks when the root is a
+/// repository's root, else those on disk below packagesDir and the component roots.
+pub fn repository_files(root: &Root) -> Vec<String> {
+    let mut files = tracked_files(&root.dir).unwrap_or_else(|| {
+        let mut files = Vec::new();
+        for dir in trees(root) {
+            files_on_disk(root.disk, &root.dir.join(&dir), &dir, &mut files);
         }
-    }
-    if existing.is_empty() {
-        return Vec::new();
-    }
-    let toplevel = Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(&env.root)
-        .output();
-    if let Ok(top) = toplevel {
-        if top.status.success()
-            && real(Path::new(String::from_utf8_lossy(&top.stdout).trim())) == real(&env.root)
-        {
-            let listed = Command::new("git")
-                .args(["ls-files", "-z", "--cached", "--"])
-                .args(&existing)
-                .current_dir(&env.root)
-                .output();
-            if let Ok(listed) = listed {
-                if listed.status.success() {
-                    return String::from_utf8_lossy(&listed.stdout)
-                        .split('\0')
-                        .filter(|s| !s.is_empty())
-                        // Deleted but still indexed, or a submodule gitlink directory.
-                        .filter(|file| is_file(&env.root.join(file)))
-                        .map(str::to_owned)
-                        .collect();
-                }
-            }
-        }
-    }
-    let mut result = Vec::new();
-    fn visit(env: &Env, dir: &str, result: &mut Vec<String>) {
-        for (name, file_type) in read_dir_sorted(&env.root.join(dir)) {
-            if name.starts_with('.') || SKIPPED_DIRECTORIES.contains(&name.as_str()) {
-                continue;
-            }
-            let relative = format!("{dir}/{name}");
-            if file_type.is_dir() {
-                visit(env, &relative, result);
-            } else if file_type.is_file() {
-                result.push(relative);
-            }
-        }
-    }
-    for dir in &existing {
-        let normalized = relative_path(Path::new("/"), &normalize(&Path::new("/").join(dir)));
-        let normalized = normalized.trim_end_matches('/');
-        visit(
-            env,
-            if normalized.is_empty() {
-                "."
-            } else {
-                normalized
-            },
-            &mut result,
-        );
-    }
-    result
+        files
+    });
+    files.par_sort_unstable();
+    files.dedup();
+    files
 }
 
-pub fn component_roots(env: &Env) -> Vec<String> {
-    match &env.settings.component_roots {
-        Some(roots) => roots.iter().map(|r| trim_slashes(r)).collect(),
-        None => {
-            let rel = relative_path(&env.root, &env.packages);
-            vec![if rel.is_empty() { ".".to_string() } else { rel }]
+/// The trees that these checks look at, relative to the root.
+fn trees(root: &Root) -> Vec<String> {
+    let mut trees = vec![relative(&root.dir, &root.packages)];
+    trees.extend(root.component_roots.iter().cloned());
+    for tree in &mut trees {
+        if tree == "." {
+            tree.clear();
         }
     }
+    // Nothing outside the root is part of the repository.
+    trees.retain(|tree| !tree.starts_with("..") && !Path::new(tree).is_absolute());
+    trees
 }
 
-fn component_folders(env: &Env) -> Vec<String> {
-    env.settings
-        .component_folders
-        .clone()
-        .unwrap_or_else(|| vec!["components".to_string(), "_components".to_string()])
-}
-
-fn allowed_unpackaged(env: &Env) -> Vec<String> {
-    env.settings
-        .allow_unpackaged_paths
-        .clone()
-        .unwrap_or_default()
-        .iter()
-        .map(|p| trim_slashes(p))
-        .collect()
+fn files_on_disk(disk: &Disk, dir: &Path, relative: &str, out: &mut Vec<String>) {
+    for entry in disk.list(dir).iter() {
+        let name = &*entry.name;
+        if name.starts_with('.') || SKIPPED_DIRECTORIES.contains(&name) || entry.ignored {
+            continue;
+        }
+        let relative = if relative.is_empty() {
+            name.to_string()
+        } else {
+            format!("{relative}/{name}")
+        };
+        match entry.kind {
+            Kind::Dir => files_on_disk(disk, &dir.join(name), &relative, out),
+            Kind::File => out.push(relative),
+            Kind::Other => {}
+        }
+    }
 }
 
 /// True when `relative` equals `prefix` or lies below it (POSIX, root-relative).
 fn under_prefix(relative: &str, prefix: &str) -> bool {
     prefix.is_empty()
         || prefix == "."
-        || relative == prefix
-        || relative.starts_with(&format!("{prefix}/"))
+        || relative
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-#[derive(PartialEq, Eq)]
-pub enum ComponentProblem {
-    Group,
-    Source,
+fn parent(path: &str) -> &str {
+    path.rfind('/').map_or("", |slash| &path[..slash])
 }
 
-/// Classifies a root-relative POSIX path in a component folder.
-pub fn component_problem(env: &Env, relative: &str) -> Option<ComponentProblem> {
-    // /(?:^|\/)(?:@[^/]+|__tests__)\//
-    let segs: Vec<&str> = relative.split('/').collect();
-    if segs.len() > 1
-        && segs[..segs.len() - 1]
-            .iter()
-            .any(|s| (s.starts_with('@') && s.len() > 1) || *s == "__tests__")
-    {
-        return None;
-    }
-    if !component_roots(env)
+/// The index of the innermost component folder in the path of a directory (root-relative), when the
+/// component rules apply there.
+fn component_group(root: &Root, dir: &[&str], path: &str) -> Option<usize> {
+    let group = dir
         .iter()
-        .any(|root| under_prefix(relative, root))
-    {
-        return None;
-    }
-    let parts = segs;
-    let folders = component_folders(env);
-    let group = parts
+        .rposition(|part| root.component_folders.iter().any(|folder| folder == part))?;
+    let exempt = dir
         .iter()
-        .enumerate()
-        .rev()
-        .find(|(index, part)| *index < parts.len() - 1 && folders.iter().any(|f| f == *part))
-        .map(|(i, _)| i)?;
-    if parts.last() == Some(&"package.json") && group + 2 == parts.len() {
-        return Some(ComponentProblem::Group);
-    }
-    if !(relative.ends_with(".ts") || relative.ends_with(".tsx")) {
-        return None;
-    }
-    let mut end = parts.len() - 1;
-    while end > group + 1 {
-        let mut dir = env.root.clone();
-        for part in &parts[..end] {
-            dir.push(part);
-        }
-        if exists(&dir.join("package.json")) {
-            return None;
-        }
-        end -= 1;
-    }
-    Some(ComponentProblem::Source)
+        .any(|part| (part.starts_with('@') && part.len() > 1) || *part == "__tests__");
+    let covered = root
+        .component_roots
+        .iter()
+        .any(|prefix| under_prefix(path, prefix));
+    (!exempt && covered).then_some(group)
+}
+
+/// Whether TypeScript in `dir` is component source that no component package owns.
+pub fn component_source(root: &Root, dir: &Path) -> bool {
+    let path = relative(&root.dir, dir);
+    let parts: Vec<&str> = segments(&path).collect();
+    let Some(group) = component_group(root, &parts, &path) else {
+        return false;
+    };
+    // A package.json anywhere below the component folder makes it a component package.
+    !dir.ancestors()
+        .take(parts.len() - group - 1)
+        .any(|dir| root.disk.has(dir, "package.json"))
+}
+
+/// Component folders that are packages themselves, as the paths of their manifests.
+pub fn component_group_packages<'f>(root: &Root, files: &'f [String]) -> Vec<&'f str> {
+    files
+        .par_iter()
+        .filter(|file| {
+            let Some(dir) = file.strip_suffix("/package.json") else {
+                return false;
+            };
+            let parts: Vec<&str> = dir.split('/').collect();
+            component_group(root, &parts, dir) == Some(parts.len() - 1)
+                && root.disk.is_file(&root.dir.join(file))
+        })
+        .map(String::as_str)
+        .collect()
 }
 
 /// Root-relative paths under packagesDir that no package.json owns.
-pub fn unpackaged_files(env: &Env) -> Vec<String> {
-    let packages_dir = relative_path(&env.root, &env.packages);
-    if packages_dir.is_empty()
-        || packages_dir.starts_with("..")
-        || Path::new(&packages_dir).is_absolute()
-    {
+pub fn unpackaged_files<'f>(root: &Root, files: &'f [String]) -> Vec<&'f str> {
+    let packages = relative(&root.dir, &root.packages);
+    if packages.is_empty() || packages.starts_with("..") || Path::new(&packages).is_absolute() {
         return Vec::new();
     }
-    let allowed = allowed_unpackaged(env);
-    let mut owners: HashMap<String, bool> = HashMap::new();
-    fn owned(
-        env: &Env,
-        packages_dir: &str,
-        owners: &mut HashMap<String, bool>,
-        directory: &str,
-    ) -> bool {
-        if directory == packages_dir || !under_prefix(directory, packages_dir) {
-            return false;
-        }
-        if let Some(found) = owners.get(directory) {
-            return *found;
-        }
-        let value = exists(&env.root.join(directory).join("package.json")) || {
-            let parent = match directory.rfind('/') {
-                Some(i) => &directory[..i],
-                None => ".",
-            };
-            owned(env, packages_dir, owners, parent)
-        };
-        owners.insert(directory.to_string(), value);
-        value
-    }
-    repository_files(env, std::slice::from_ref(&packages_dir))
-        .into_iter()
+    let allowed: Vec<String> = root
+        .settings
+        .allow_unpackaged_paths
+        .iter()
+        .flatten()
+        .map(|path| trim_slashes(path))
+        .collect();
+    // The files are sorted, so most of a directory's files are together and share one answer.
+    files
+        .par_chunk_by(|a, b| parent(a) == parent(b))
+        .filter(|files| {
+            under_prefix(&files[0], &packages) && !owned(root, &packages, parent(&files[0]))
+        })
+        .flat_map_iter(|files| files.iter().map(String::as_str))
         .filter(|file| {
-            let parent = match file.rfind('/') {
-                Some(i) => &file[..i],
-                None => ".",
-            };
-            !owned(env, &packages_dir, &mut owners, parent)
-                && !allowed.iter().any(|prefix| under_prefix(file, prefix))
+            !allowed.iter().any(|prefix| under_prefix(file, prefix))
+                // Deleted but still in the index, or a submodule's directory.
+                && root.disk.is_file(&root.dir.join(file))
         })
         .collect()
+}
+
+/// Whether a directory, or one above it below `packages`, is a package.
+fn owned(root: &Root, packages: &str, mut directory: &str) -> bool {
+    while directory.len() > packages.len() {
+        if root.disk.has(&root.dir.join(directory), "package.json") {
+            return true;
+        }
+        directory = parent(directory);
+    }
+    false
 }

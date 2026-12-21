@@ -1,15 +1,13 @@
 //! `manifestProblems`: what `package-manifest` says about one package.json.
 
-use crate::json::{export_entry, is_object, leaves, non_null_leaves, object_entries};
-use crate::paths::*;
+use crate::disk::{Kind, PackageInfo};
+use crate::json::{export_entry, is_object, targets};
 use crate::rust::has_package_cargo;
-use crate::workspace::{
-    file_exists, has_code_extension, local_target, relative_specifier, strip_code_extension, Env,
-    PackageInfo,
-};
-use regex::Regex;
+use crate::workspace::{local_target, relative_specifier, strip_code_extension, Root};
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::io::Read;
+use std::path::Path;
 
 pub const DEPENDENCY_FIELDS: [&str; 4] = [
     "dependencies",
@@ -18,12 +16,61 @@ pub const DEPENDENCY_FIELDS: [&str; 4] = [
     "optionalDependencies",
 ];
 
-pub fn reverse_dns_name() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^(?:@[a-z0-9-][a-z0-9._-]*/)[a-z][a-z0-9_-]*(?:\.[_]*[a-z0-9][a-z0-9_-]*)+$")
-            .unwrap()
-    })
+/// `/^@[a-z0-9-][a-z0-9._-]*\/[a-z][a-z0-9_-]*(?:\._*[a-z0-9][a-z0-9_-]*)+$/`: a scoped reverse-DNS name.
+pub fn is_reverse_dns_name(name: &str) -> bool {
+    let word = |text: &str, first: fn(u8) -> bool| {
+        text.bytes().next().is_some_and(first)
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    };
+    let lower_or_digit = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let Some((scope, path)) = name.strip_prefix('@').and_then(|n| n.split_once('/')) else {
+        return false;
+    };
+    let scope_ok = scope
+        .bytes()
+        .next()
+        .is_some_and(|b| lower_or_digit(b) || b == b'-')
+        && scope
+            .bytes()
+            .all(|b| lower_or_digit(b) || matches!(b, b'.' | b'_' | b'-'));
+    let Some((first, rest)) = path.split_once('.') else {
+        return false;
+    };
+    scope_ok
+        && word(first, |b| b.is_ascii_lowercase())
+        && rest.split('.').all(|part| {
+            word(part.trim_start_matches('_'), |b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit()
+            })
+        })
+}
+
+/// The first line of a file, without a BOM or line ending. `None` when it cannot be read.
+fn first_line(path: &Path) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        let end = memchr::memchr(b'\n', &chunk[..read]);
+        line.extend_from_slice(&chunk[..end.unwrap_or(read)]);
+        if read == 0 || end.is_some() {
+            break;
+        }
+    }
+    while line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.starts_with(b"\xef\xbb\xbf") {
+        line.drain(..3);
+    }
+    Some(line)
 }
 
 fn valid_target(value: Option<&Value>) -> bool {
@@ -44,17 +91,18 @@ fn valid_target(value: Option<&Value>) -> bool {
     }
 }
 
-pub fn manifest_problems(env: &Env, info: &PackageInfo) -> Vec<String> {
+pub fn manifest_problems(root: &Root, info: &PackageInfo) -> Vec<String> {
     let mut problems = Vec::new();
-    let rust_package = has_package_cargo(&info.dir);
+    let disk = root.disk;
+    let rust_package = has_package_cargo(disk, &info.dir);
     let Some(manifest) = info.manifest.as_ref() else {
         return vec!["package.json must contain a valid JSON object".to_string()];
     };
     let name = info.name.as_deref();
-    if !reverse_dns_name().is_match(name.unwrap_or("")) {
+    if !is_reverse_dns_name(name.unwrap_or("")) {
         problems.push("name must be a scoped reverse-DNS name".to_string());
     }
-    let expected = env.expected_name(&info.dir);
+    let expected = root.expected_name(&info.dir);
     if name != Some(expected.as_str()) {
         problems.push(format!("name must be {expected}"));
     }
@@ -70,24 +118,24 @@ pub fn manifest_problems(env: &Env, info: &PackageInfo) -> Vec<String> {
             problems.push("exports must expose a root entrypoint \".\"".to_string());
         }
     }
-    let readme = info.dir.join("README.md");
-    match std::fs::read(&readme) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            let first = text.split('\n').next().unwrap_or("").trim_end_matches('\r');
-            if first != format!("# {}", name.unwrap_or("null")) {
+    let readme = disk
+        .has(&info.dir, "README.md")
+        .then(|| first_line(&info.dir.join("README.md")))
+        .flatten();
+    match readme {
+        Some(line) => {
+            if line.strip_prefix(b"# ") != Some(name.unwrap_or("null").as_bytes()) {
                 problems.push("README.md title must be the package name".to_string());
             }
         }
-        Err(_) => problems.push("missing README.md".to_string()),
+        None => problems.push("missing README.md".to_string()),
     }
     for field in DEPENDENCY_FIELDS {
         match manifest.get(field) {
             None => continue,
             Some(Value::Object(map)) => {
                 for (dep, version) in map {
-                    if dep.starts_with(&format!("{}/", env.scope))
+                    if dep.starts_with(&root.scope_prefix)
                         && !version
                             .as_str()
                             .is_some_and(|v| v.starts_with("workspace:"))
@@ -99,25 +147,35 @@ pub fn manifest_problems(env: &Env, info: &PackageInfo) -> Vec<String> {
             Some(_) => problems.push(format!("{field} must be an object")),
         }
     }
-    for (key, value) in object_entries(manifest.get("imports")) {
+    // An array has indexes for keys, as `Object.entries` gives them.
+    let imports: Vec<(Cow<str>, &Value)> = match manifest.get("imports") {
+        Some(Value::Object(map)) => map.iter().map(|(k, v)| (k.into(), v)).collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .enumerate()
+            .map(|(index, v)| (index.to_string().into(), v))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for (key, value) in imports {
         if !key.starts_with('#') || key == "#" || key.starts_with("#/") {
             problems.push(format!("invalid imports key {key}"));
         }
-        if !valid_target(Some(&value)) {
+        if !valid_target(Some(value)) {
             problems.push(format!("imports[{key}] has an invalid target"));
         }
-        for target in leaves(Some(&value)).into_iter().flatten() {
+        for target in targets(Some(value)) {
             if target.starts_with("./") {
-                match local_target(&info.dir, &target) {
+                match local_target(disk, &info.dir, target) {
                     None => problems.push(format!("imports[{key}] escapes its package: {target}")),
                     Some(file) => {
-                        if !target.contains('*') && !file_exists(&file) {
+                        if !target.contains('*') && !disk.is_file(&file) {
                             problems
                                 .push(format!("imports[{key}] target does not exist: {target}"));
                         }
                     }
                 }
-            } else if relative_specifier(&target)
+            } else if relative_specifier(target)
                 || target.starts_with('/')
                 || target.starts_with("file:")
             {
@@ -126,35 +184,29 @@ pub fn manifest_problems(env: &Env, info: &PackageInfo) -> Vec<String> {
         }
     }
     let exports = manifest.get("exports");
-    let entries: Vec<(String, Option<Value>)> = if exports.is_none() && rust_package {
-        Vec::new()
-    } else if let Some(Value::Object(map)) = exports.filter(|v| v.is_object()) {
-        if map.keys().any(|k| k.starts_with('.')) {
-            map.iter()
-                .map(|(k, v)| (k.clone(), Some(v.clone())))
-                .collect()
-        } else {
-            vec![(".".to_string(), exports.cloned())]
+    let entries: Vec<(&str, Option<&Value>)> = match exports {
+        None if rust_package => Vec::new(),
+        Some(Value::Object(map)) if map.keys().any(|k| k.starts_with('.')) => {
+            map.iter().map(|(k, v)| (k.as_str(), Some(v))).collect()
         }
-    } else {
-        vec![(".".to_string(), exports.cloned())]
+        _ => vec![(".", exports)],
     };
-    for (key, value) in &entries {
+    for (key, value) in entries {
         if key != "." && !key.starts_with("./") {
             problems.push(format!("invalid exports key {key}"));
         }
-        if !valid_target(value.as_ref()) {
+        if !valid_target(value) {
             problems.push(format!("exports[{key}] has an invalid target"));
         }
-        for target in non_null_leaves(value.as_ref()) {
-            let Some(file) = local_target(&info.dir, &target) else {
+        for target in targets(value) {
+            let Some(file) = local_target(disk, &info.dir, target) else {
                 problems.push(format!("invalid exports[{key}] target {target}"));
                 continue;
             };
-            if !target.contains('*') && !file_exists(&file) {
+            if !target.contains('*') && !disk.is_file(&file) {
                 problems.push(format!("exports[{key}] target does not exist: {target}"));
             }
-            let Some(stem) = strip_code_extension(&target) else {
+            let Some(stem) = strip_code_extension(target) else {
                 continue;
             };
             let expected: Vec<String> = if key == "." {
@@ -178,17 +230,72 @@ pub fn manifest_problems(env: &Env, info: &PackageInfo) -> Vec<String> {
     if bin.is_some() && !is_object(bin) {
         problems.push("bin must map command names to script paths".to_string());
     }
-    for (filename, _) in read_dir_sorted(&info.dir) {
-        let bytes = filename.as_bytes();
-        if bytes.len() < 2 || bytes[0] != b'_' || bytes[1] == b'_' || !has_code_extension(&filename)
-        {
+    for entry in disk.list(&info.dir).iter() {
+        let filename = &*entry.name;
+        if entry.kind == Kind::Dir || !filename.starts_with('_') || filename.starts_with("__") {
             continue;
         }
-        let stem = strip_code_extension(&filename).unwrap_or(&filename);
+        let Some(stem) = strip_code_extension(filename).filter(|_| filename.len() > 1) else {
+            continue;
+        };
         let expected = format!("./{filename}");
         if bin.and_then(|b| b.get(stem)).and_then(Value::as_str) != Some(expected.as_str()) {
             problems.push(format!("bin[{stem}] must be ./{filename}"));
         }
     }
     problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverse_dns_names() {
+        for name in [
+            "@-/org.example",
+            "@-/org.example.app",
+            "@my.scope/com.npmjs.a-b_c",
+            "@-/org.example.__parts._x9",
+            "@0/a.0",
+        ] {
+            assert!(is_reverse_dns_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "org.example",
+            "@-/org",
+            "@-/Org.example",
+            "@-/0rg.example",
+            "@-/org..example",
+            "@-/org.example.",
+            "@-/org._",
+            "@-/org.-a",
+            "@-/org.a/b",
+            "@/org.example",
+            "@_/org.example",
+            "@-/_org.example",
+            "@-/org.exämple",
+        ] {
+            assert!(!is_reverse_dns_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_first_line_of_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("README.md");
+        let long = "x".repeat(2000);
+        for (text, expected) in [
+            ("# a\nb", "# a"),
+            ("\u{feff}# a\r\nb", "# a"),
+            ("# a", "# a"),
+            ("", ""),
+            (&format!("{long}\n# a"), &*long),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(first_line(&file).unwrap(), expected.as_bytes());
+        }
+        assert_eq!(first_line(&dir.path().join("none")), None);
+    }
 }
