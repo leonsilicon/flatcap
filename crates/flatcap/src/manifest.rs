@@ -26,6 +26,14 @@ pub fn reverse_dns_name() -> &'static Regex {
     })
 }
 
+/// The first segment of a package name that starts with `__`, which marks a script file and never a
+/// folder. Names such as `__tests__` and `__mocks__` are the test tools' own.
+pub fn script_prefixed_segment(name: &str) -> Option<&str> {
+    let path = name.split_once('/').map_or(name, |(_, path)| path);
+    path.split('.')
+        .find(|s| s.starts_with("__") && !(s.len() > 4 && s.ends_with("__")))
+}
+
 fn valid_target(value: Option<&Value>) -> bool {
     match value {
         Some(Value::String(_)) | Some(Value::Null) => true,
@@ -53,6 +61,12 @@ pub fn manifest_problems(env: &Env, info: &PackageInfo) -> Vec<String> {
     let name = info.name.as_deref();
     if !reverse_dns_name().is_match(name.unwrap_or("")) {
         problems.push("name must be a scoped reverse-DNS name".to_string());
+    }
+    if let Some(segment) = script_prefixed_segment(name.unwrap_or("")) {
+        problems.push(format!(
+            "folder {segment} must be _{}: __ marks a script file that has no bin entry, not a package",
+            segment.trim_start_matches('_')
+        ));
     }
     let expected = env.expected_name(&info.dir);
     if name != Some(expected.as_str()) {
@@ -177,6 +191,18 @@ pub fn manifest_problems(env: &Env, info: &PackageInfo) -> Vec<String> {
     let bin = manifest.get("bin");
     if bin.is_some() && !is_object(bin) {
         problems.push("bin must map command names to script paths".to_string());
+    }
+    for (command, target) in object_entries(bin) {
+        let Some(target) = target.as_str() else {
+            continue;
+        };
+        let file = target.rsplit('/').next().unwrap_or(target);
+        if file.starts_with("__") && has_code_extension(file) {
+            problems.push(format!(
+                "bin[{command}] must not register {target}: __ marks a script that has no bin entry, so name it _{}",
+                file.trim_start_matches('_')
+            ));
+        }
     }
     for (filename, _) in read_dir_sorted(&info.dir) {
         let bytes = filename.as_bytes();

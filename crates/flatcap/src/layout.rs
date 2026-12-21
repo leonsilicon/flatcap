@@ -12,7 +12,7 @@ fn real(path: &Path) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| normalize(path))
 }
 
-fn trim_slashes(value: &str) -> String {
+pub(crate) fn trim_slashes(value: &str) -> String {
     let mut s = value;
     while let Some(rest) = s.strip_prefix("./") {
         s = rest;
@@ -116,7 +116,7 @@ fn allowed_unpackaged(env: &Env) -> Vec<String> {
 }
 
 /// True when `relative` equals `prefix` or lies below it (POSIX, root-relative).
-fn under_prefix(relative: &str, prefix: &str) -> bool {
+pub(crate) fn under_prefix(relative: &str, prefix: &str) -> bool {
     prefix.is_empty()
         || prefix == "."
         || relative == prefix

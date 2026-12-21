@@ -16,6 +16,8 @@ pub struct Settings {
     pub component_roots: Option<Vec<String>>,
     pub component_folders: Option<Vec<String>>,
     pub allow_unpackaged_paths: Option<Vec<String>>,
+    pub allow_dependency_cycles: Vec<String>,
+    pub public_packages: Vec<String>,
 }
 
 /// The configuration: the `flatcap` field of the root package.json, or `--settings`.

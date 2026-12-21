@@ -12,20 +12,21 @@ Rules for a flatcap monorepo:
 - Package names should be in reverse DNS format, and the scope should be `-` (e.g. `@-/com.leonsilicon.myapp.component.ui.button`). These scoped packages should all live in `packages/`. The name of the package should reflect its location in the filesystem, where each path segment maps to a folder name.
 - To define an **internal package**, use a path segment that starts with `_`
   - Internal packages may only be imported by packages that start with the same prefix (e.g. `@-/com.leonsilicon.myapp._context` may be imported by any package that starts with `@-/com.leonsilicon.myapp.`)
-- To define a **private package**, use a path segment that starts with `__`
-  - Private packages may only be imported by the parent package (e.g. `@-/com.leonsilicon.myapp.component.keyboard.__components.key` may ONLY be imported by `@-/com.leonsilicon.myapp.component.keyboard`)
+  - Make a package internal as soon as only its parent's tree uses it: a package that nothing outside its parent depends on should not be public.
+  - `_` is the only prefix that restricts a package. `__` never names a folder: it marks a script file with no `bin` entry (see below).
 - To define a **detached package**, use a path segment that starts with `+` (note that this won't be part of the package name, e.g. `com/leonsilicon/myapp/+pkg` -> `com.leonsilicon.myapp.pkg`).
-  - Detached packages may NOT import any internal or private packages.
+  - Detached packages may NOT import any internal packages.
+- Packages must not depend on each other in a cycle. Packages in a cycle are one package in several folders: move what they share into a package of its own, or merge them.
 - Packages must be flat. All of a package's code files should be next to the package's `package.json` file.
   - For certain files (such as assets), you can use a folder prefixed with an at sign (e.g. `@assets`) to mark a directory as belonging to the package.
   - Files that are exported from the package must start with a `+`, and must match the exported path in the package.json `"exports"` property. `+.ts` should be used for the root (`"."`) path.
     - These `+` prefixed files should ONLY contain re-exports. A package with nothing to export (say, one holding only native code) may give `+.ts` just `export {};`, the TypeScript module marker. A Rust package (`Cargo.toml` with `[package]` beside `package.json`) needs no `"exports"`, `"imports"` or `+.ts` at all.
     - For simple nested path exports, you can replace slashes with double underscores (e.g. `import pkg from "@-/com.leonsilicon.myapp.lib.db/sqlite-core/migrator"` -> `com/leonsilicon/myapp/lib/db/+sqlite-core__migrator.ts` to maintain a flat package.
     - For complex nested path exports, you can use a folder named `+` and mirror the exact export structure inside that folder (without having to prefix any of those files with `+`, e.g. `com/leonsilicon/myapp/lib/db/+/sqlite-core/migrator.ts`)
-  - A package never re-exports another package, not even through a `+` entrypoint: importers import each name from the package that defines it, and declare that package. Only npm wrappers (`packages/com/npmjs`) re-export, and only their upstream package. A package's own internal and private descendants are part of it, so it may re-export them.
+  - A package never re-exports another package, not even through a `+` entrypoint: importers import each name from the package that defines it, and declare that package. Only npm wrappers (`packages/com/npmjs`) re-export, and only their upstream package. A package's own internal descendants are part of it, so it may re-export them.
   - "Internal" subpaths (e.g. exposing an internal function for testing purposes) can use a `+_` prefix, e.g. `+_core.ts` and imported via `my-pkg/_core`
 - Relative imports are banned. A package should prefer using `package.json` subpath imports. The convention is to omit the extension for source code files (i.e. JavaScript/TypeScript files), and keep the extension for non-JS files (this is so it's clear when import attributes are needed for importing file extensions like `.json` ).
-- The convention for files that are script entrypoints (defined in the package.json `"bin"` property) is to use a single underscore and a unique name (e.g. `_build-ios.ts`) so they can be run with `vpx/bunx/npx _build-ios`. "Internal" scripts that shouldn't be accessible repo-wide (i.e. shouldn't have a bin entry) should use a double underscore prefix (e.g. `__postinstall.ts`).
+- The convention for files that are script entrypoints (defined in the package.json `"bin"` property) is to use a single underscore and a unique name (e.g. `_build-ios.ts`) so they can be run with `vpx/bunx/npx _build-ios`. "Internal" scripts that shouldn't be accessible repo-wide (i.e. shouldn't have a bin entry) should use a double underscore prefix (e.g. `__postinstall.ts`). A leading `__` always means this, and such a file is never registered in `"bin"`.
 - Generated source files sit beside the package's hand-written code and start with a dash (e.g. `-types.ts`, `-Counter.ts`, `-Counter.web.ts`), never in a `generated/typescript/` folder and never with a `.gen.ts` suffix. Nothing hand-written starts with a dash, so the prefix alone says a file is generated, and generated files sort together in a listing. A generator is configured to write these names (Rex: `typescript-file = "-{name}.ts"`), so the files stay in sync with their source; they can be imported through `#` subpath imports and re-exported by `+` entrypoints like any other file.
   - Every generated file starts with a comment that says it is generated and by what (e.g. `// Generated by Rex from counter::Counter (src/lib.rs). Do not edit.`). Generated output that is not source code (Kotlin, Swift, JSON, native build files) goes in a `generated/` folder, and also starts with such a comment where its format has comments (JSON has none).
 
@@ -38,7 +39,7 @@ packages/
   com/leonsilicon/myapp
     components/
       keyboard/
-        __components/
+        _components/
           key/
             +.ts
             key.tsx
@@ -52,7 +53,7 @@ packages/
           -types.ts
           __postinstall.ts
         package.json
-        index.ts
+        +.ts
         keyboard.tsx
   com/npmjs
     npm-wrapper-package/

@@ -3,6 +3,7 @@
 
 use crate::json::{self, is_object, truthy};
 use crate::paths::*;
+use crate::rules::Diagnostic;
 use crate::rust::Scan;
 use crate::settings::Settings;
 use dashmap::DashMap;
@@ -54,6 +55,7 @@ pub struct Context {
     roots: DashMap<PathBuf, PathBuf>,
     pub scans: DashMap<PathBuf, Arc<OnceLock<Scan>>>,
     pub package_problems: DashMap<PathBuf, Arc<OnceLock<Vec<String>>>>,
+    pub graph_findings: DashMap<PathBuf, Arc<OnceLock<Vec<Diagnostic>>>>,
 }
 
 impl Context {
@@ -65,6 +67,7 @@ impl Context {
             roots: DashMap::new(),
             scans: DashMap::new(),
             package_problems: DashMap::new(),
+            graph_findings: DashMap::new(),
         }
     }
 

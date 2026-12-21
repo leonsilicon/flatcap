@@ -1,9 +1,12 @@
 //! The `flatcap/*` rules over JavaScript and TypeScript files and package manifests.
 
 use crate::facts::{Facts, Spec, StmtKind};
+use crate::graph;
 use crate::json::{map_entry, Entry};
 use crate::layout;
-use crate::manifest::{manifest_problems, reverse_dns_name, DEPENDENCY_FIELDS};
+use crate::manifest::{
+    manifest_problems, reverse_dns_name, script_prefixed_segment, DEPENDENCY_FIELDS,
+};
 use crate::paths::*;
 use crate::rust::{collect_scan, has_package_cargo, rust_package_problems, Scan};
 use crate::workspace::{
@@ -179,49 +182,23 @@ fn package_manifest(env: &Env, r: &mut Reporter) {
 
 use crate::workspace::relative_path;
 
-struct Restriction {
-    message_id: &'static str,
-    parent: String,
-}
-
-fn restriction(env: &Env, imported: &str) -> Option<Restriction> {
-    let owner = env.owner.as_ref()?;
-    let current = owner.name.as_deref();
+/// The package a protected (`_`) segment of `imported` belongs to, when the checked file may not import it.
+fn restriction(env: &Env, imported: &str) -> Option<String> {
+    let current = env.owner.as_ref()?.name.as_deref();
     if current == Some(imported) {
         return None;
     }
     let slash = imported.find('/').map(|i| i + 1).unwrap_or(0);
-    let parts: Vec<&str> = imported[slash..].split('.').collect();
-    let scope = &imported[..slash];
+    let (scope, path) = imported.split_at(slash);
+    let parts: Vec<&str> = path.split('.').collect();
     for index in 0..parts.len() {
         if !parts[index].starts_with('_') {
             continue;
         }
         let parent = format!("{scope}{}", parts[..index].join("."));
-        let restricted_tree = format!("{scope}{}", parts[..=index].join("."));
-        let private = parts[index].starts_with("__");
-        // A private implementation can own further internal packages, but sibling consumers cannot
-        // use a deeper protected segment to bypass the outer private boundary.
-        let owns_inside = current.is_some_and(|c| {
-            c.starts_with(&format!("{restricted_tree}.")) && imported.starts_with(&format!("{c}."))
-        });
-        let allowed = if private {
-            current == Some(parent.as_str())
-                || current == Some(restricted_tree.as_str())
-                || owns_inside
-        } else {
-            current == Some(parent.as_str())
-                || current.is_some_and(|c| c.starts_with(&format!("{parent}.")))
-        };
+        let allowed = current.is_some_and(|c| c == parent || c.starts_with(&format!("{parent}.")));
         if env.detached || !allowed {
-            return Some(Restriction {
-                message_id: if private {
-                    "privateImport"
-                } else {
-                    "internalImport"
-                },
-                parent,
-            });
+            return Some(parent);
         }
     }
     None
@@ -337,22 +314,11 @@ fn specifier_rules(env: &Env, facts: &Facts, r: &mut Reporter) {
         }
         // no-encapsulation-violating-imports
         if specifier.starts_with(&scope_prefix) {
-            if let Some(v) = restriction(env, &package_name(specifier)) {
-                let message = if v.message_id == "privateImport" {
-                    format!(
-                        "{specifier} is private to {}; detached packages cannot import it.",
-                        v.parent
-                    )
-                } else {
-                    format!(
-                        "{specifier} is protected to {} and its descendants; detached packages cannot import it.",
-                        v.parent
-                    )
-                };
+            if let Some(parent) = restriction(env, &package_name(specifier)) {
                 r.report(
                     "no-encapsulation-violating-imports",
-                    v.message_id,
-                    message,
+                    "internalImport",
+                    format!("{specifier} is protected to {parent} and its descendants; detached packages cannot import it."),
                     start,
                     end,
                 );
@@ -563,7 +529,7 @@ fn foreign_source(env: &Env, specifier: &str, seen: &mut Vec<String>) -> Option<
     }
     let name = package_name(specifier);
     let own = owner.name.as_deref().unwrap_or("");
-    // A package's own protected or private descendants are its implementation: only it can import them.
+    // A package's own protected descendants are its implementation: nothing outside it can import them.
     let restricted_child = !own.is_empty()
         && name
             .strip_prefix(own)
@@ -735,6 +701,18 @@ fn simple_rules(env: &Env, facts: &Facts, r: &mut Reporter) {
                 end,
             );
         }
+        if let Some(segment) = script_prefixed_segment(&name) {
+            r.report(
+                "package-name",
+                "scriptPrefixedFolder",
+                format!(
+                    "Rename folder {segment} to _{}: __ marks a script file that has no bin entry, not a package.",
+                    segment.trim_start_matches('_')
+                ),
+                start,
+                end,
+            );
+        }
         // package-name-matches-path
         let expected = env.expected_name(&owner.dir);
         if owner.name.as_deref() != Some(expected.as_str()) {
@@ -792,11 +770,30 @@ fn layout_rules(env: &Env, facts: &Facts, r: &mut Reporter) {
     }
 }
 
+/// no-dependency-cycles and no-needlessly-public-packages: checked when a root-level file is linted.
+fn graph_rules(env: &Env, r: &mut Reporter) {
+    if env.filename.parent() != Some(env.root.as_path()) {
+        return;
+    }
+    let cell = env
+        .ctx
+        .graph_findings
+        .entry(env.root.clone())
+        .or_default()
+        .clone();
+    let findings = cell.get_or_init(|| {
+        let scan = scan_for(env);
+        graph::workspace_findings(env, scan.get_or_init(|| collect_scan(env)))
+    });
+    r.out.extend(findings.iter().cloned());
+}
+
 pub fn check_file(env: &Env, facts: &Facts) -> Vec<Diagnostic> {
     let mut reporter = Reporter { out: Vec::new() };
     simple_rules(env, facts, &mut reporter);
     layout_rules(env, facts, &mut reporter);
     package_manifest(env, &mut reporter);
+    graph_rules(env, &mut reporter);
     specifier_rules(env, facts, &mut reporter);
     private_script_rules(env, facts, &mut reporter);
     no_cross_package_reexports(env, facts, &mut reporter);

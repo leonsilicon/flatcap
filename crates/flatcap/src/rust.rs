@@ -259,32 +259,18 @@ fn crate_restriction(
             continue;
         }
         let parent = format!("{scope}/{}", parts[..index].join("."));
-        let restricted_tree = format!("{scope}/{}", parts[..=index].join("."));
-        let private_package = parts[index].starts_with("__");
         let importer_name = env.info(importer_dir).name.clone();
-        let importer = importer_name.as_deref();
-        let owns_target_inside_private_tree = importer.is_some_and(|n| {
-            n.starts_with(&format!("{restricted_tree}."))
-                && target_name.starts_with(&format!("{n}."))
-        });
-        let allowed = if private_package {
-            importer == Some(parent.as_str())
-                || importer == Some(restricted_tree.as_str())
-                || owns_target_inside_private_tree
-        } else {
-            importer == Some(parent.as_str())
-                || importer.is_some_and(|n| n.starts_with(&format!("{parent}.")))
-        };
+        let allowed = importer_name
+            .as_deref()
+            .is_some_and(|n| n == parent || n.starts_with(&format!("{parent}.")));
         let detached = inside(&env.packages, importer_dir)
             && segments(&relative_path(&env.packages, importer_dir))
                 .iter()
                 .any(|s| s.starts_with('+'));
         if detached || !allowed {
-            return Some(if private_package {
-                format!("rust dependency {crate_name} is private to {parent}")
-            } else {
-                format!("rust dependency {crate_name} is protected to {parent} and its descendants")
-            });
+            return Some(format!(
+                "rust dependency {crate_name} is protected to {parent} and its descendants"
+            ));
         }
     }
     None

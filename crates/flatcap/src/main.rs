@@ -59,13 +59,15 @@ struct Args {
 }
 
 /// Every rule of the JavaScript and TypeScript pass, as `rules.rs` names them.
-const FILE_RULES: [&str; 16] = [
+const FILE_RULES: [&str; 18] = [
     "component-packages",
     "flat-package-files",
     "generated-files",
     "no-cross-package-reexports",
+    "no-dependency-cycles",
     "no-encapsulation-violating-imports",
     "no-export-from-private-file",
+    "no-needlessly-public-packages",
     "no-relative-imports",
     "no-undeclared-dependencies",
     "no-unpackaged-files",

@@ -43,8 +43,8 @@ function pkg(location, patch = {}) {
 const app = pkg("org/example/app");
 const other = pkg("org/example/other");
 const protectedPackage = pkg("org/example/app/_context");
-const privatePackage = pkg("org/example/app/__parts/key");
-const nestedRestricted = pkg("org/example/app/__parts/key/_helpers");
+const nestedProtected = pkg("org/example/app/_parts/key");
+const deeplyProtected = pkg("org/example/app/_parts/key/_helpers");
 const detached = pkg("org/example/app/+entry");
 const detachedChild = pkg("org/example/app/+entry/child");
 const child = pkg("org/example/app/child");
@@ -258,39 +258,38 @@ test("protected package boundaries include separator and scope", async () => {
     similarlyNamed.file(),
   );
 });
-test("private packages only admit their owner and themselves", async () => {
-  await expect(
-    "no-encapsulation-violating-imports",
-    `import "${privatePackage.name}";`,
-    [],
-    app.file(),
-  );
-  await expect(
-    "no-encapsulation-violating-imports",
-    `import "${privatePackage.name}";`,
-    [],
-    privatePackage.file(),
-  );
-  await expect(
-    "no-encapsulation-violating-imports",
-    `import "${privatePackage.name}";`,
-    ["privateImport"],
-    child.file(),
-  );
+test("every protected segment on the way to a package applies", async () => {
+  const rule = "no-encapsulation-violating-imports";
+  for (const file of [app.file(), child.file(), nestedProtected.file()])
+    await expect(rule, `import "${nestedProtected.name}";`, [], file);
+  await expect(rule, `import "${nestedProtected.name}";`, ["internalImport"], other.file());
+  await expect(rule, `import "${deeplyProtected.name}";`, [], nestedProtected.file());
+  // Inside app, but not inside _parts/key, which _helpers belongs to.
+  await expect(rule, `import "${deeplyProtected.name}";`, ["internalImport"], child.file());
 });
-test("nested protected segments cannot conceal outer private boundaries", async () => {
+test("a double underscore marks script files, never folders", async () => {
+  const folder = pkg("org/example/scripts/__parts/key");
+  const messages = await lint("package-name", "", folder.file());
+  assert.deepEqual(messages.map((m) => m.messageId), ["scriptPrefixedFolder"]);
+  assert.match(messages[0].message, /Rename folder __parts to _parts/);
+  // It still starts with an underscore, so it stays protected until it is renamed.
   await expect(
     "no-encapsulation-violating-imports",
-    `import "${nestedRestricted.name}";`,
-    ["privateImport"],
+    `import "${folder.name}";`,
+    ["internalImport"],
     other.file(),
   );
-  await expect(
-    "no-encapsulation-violating-imports",
-    `import "${nestedRestricted.name}";`,
-    [],
-    privatePackage.file(),
-  );
+  // The test tools' own folder names are not Flatcap's to rename.
+  await expect("package-name", "", [], pkg("org/example/app/__tests__").file());
+
+  const scripts = pkg("org/example/bins", {
+    bin: { _build: "./_build.ts", gen: "./__gen.ts" },
+  });
+  for (const name of ["_build.ts", "__gen.ts"])
+    fs.chmodSync(write(scripts.file(name), "#!/usr/bin/env node\n"), 0o755);
+  const [{ message }] = await lint("package-manifest", "", scripts.file());
+  assert.match(message, /bin\[gen\] must not register \.\/__gen\.ts/);
+  assert.ok(!message.includes("bin[_build]"), message);
 });
 test("detached restriction is inherited by descendants", async () => {
   for (const owner of [detached, detachedChild])
@@ -410,7 +409,7 @@ test("workspace exports resolve root, subpath, query, patterns, and conditional 
   await expect("no-unresolved-imports", 'import "@-/org.not-found";', ["unknownPackage"]);
   await expect("no-unresolved-imports", `import "${detached.name}";`, []);
 });
-test("private scripts require shebangs and executable mode", async () => {
+test("unlisted scripts require shebangs and executable mode", async () => {
   const file = write(app.file("__build.ts"), "console.log(1);");
   fs.chmodSync(file, 0o644);
   await expect(
@@ -422,7 +421,7 @@ test("private scripts require shebangs and executable mode", async () => {
   fs.chmodSync(file, 0o755);
   await expect("private-script-files", "#!/usr/bin/env node\nconsole.log(1);", [], file);
 });
-test("private scripts cannot export, but can declare a TypeScript module marker", async () => {
+test("unlisted scripts cannot export, but can declare a TypeScript module marker", async () => {
   await expect(
     "no-export-from-private-file",
     "export const value = 1;",
@@ -488,9 +487,9 @@ test("packages never re-export another package; npm wrappers do", async () => {
   await expect(rule, 'export { value } from "@-/org.example.app";', [], app.file());
   await expect(rule, 'import { value } from "@-/org.example.other"; const x = value; export { x };', [], app.file());
   await expect(rule, 'export { value } from "@-/org.example.other";', ["reexportFrom"], app.file());
-  // Its own protected and private descendants are the package's implementation; other children are packages of their own.
+  // Its own protected descendants are the package's implementation; other children are packages of their own.
   await expect(rule, 'export { value } from "@-/org.example.app._context";', [], app.file());
-  await expect(rule, 'import { value } from "@-/org.example.app.__parts.key"; export { value };', [], app.file());
+  await expect(rule, 'import { value } from "@-/org.example.app._parts.key"; export { value };', [], app.file());
   await expect(rule, 'export { value } from "@-/org.example.app.child";', ["reexportFrom"], app.file());
   await expect(rule, 'export { value } from "@-/org.example.app.entry";', ["reexportFrom"], app.file());
   await expect(rule, 'export { value } from "@-/org.example.app._context";', ["reexportFrom"], other.file());
@@ -1117,6 +1116,140 @@ function layoutRoot(name, files, settings = {}) {
   };
 }
 const texts = (messages) => messages.map((m) => m.message);
+
+/** A manifest for the graph rules: a name for its path, and the workspace packages it depends on. */
+const manifest = (location, dependencies = [], field = "dependencies") =>
+  JSON.stringify({
+    name: `@-/${location.split("/").map((s) => s.replace(/^\+/, "")).join(".")}`,
+    type: "module",
+    [field]: Object.fromEntries(dependencies.map((d) => [`@-/${d}`, "workspace:*"])),
+  });
+const graphRepo = (name, packages, settings, files = {}) =>
+  layoutRoot(
+    name,
+    {
+      ...Object.fromEntries(
+        Object.entries(packages).map(([location, dependencies]) => [
+          `packages/${location}/package.json`,
+          manifest(location, dependencies),
+        ]),
+      ),
+      ...files,
+    },
+    settings,
+  );
+const reportedFiles = (repo, messages) => messages.map((m) => path.relative(repo.dir, m.file));
+
+test("no-dependency-cycles reports each cyclic group once, with its shortest cycle", async () => {
+  const packages = {
+    "org/a": ["org.b"],
+    "org/b": ["org.c"],
+    "org/c": ["org.a", "org.b"],
+    "org/leaf": [],
+    "org/user": ["org.a", "org.leaf"],
+    "org/x": ["org.y"],
+    "org/y": ["org.x"],
+  };
+  const repo = graphRepo("graph-cycles", packages);
+  const messages = await repo.messages("no-dependency-cycles");
+  assert.deepEqual(reportedFiles(repo, messages), [
+    "packages/org/b/package.json",
+    "packages/org/x/package.json",
+  ]);
+  assert.match(messages[0].message, /3 packages .* shortest is @-\/org\.b -> @-\/org\.c -> @-\/org\.b\./);
+  assert.match(messages[1].message, /each other: @-\/org\.x -> @-\/org\.y -> @-\/org\.x\./);
+
+  const allowed = graphRepo("graph-cycles-allowed", packages, {
+    allowDependencyCycles: ["org/c", "org/x"],
+  });
+  assert.deepEqual(await allowed.messages("no-dependency-cycles"), []);
+  // A file inside a package does not run the workspace check.
+  assert.deepEqual(await repo.messages("no-dependency-cycles", repo.file("packages/org/a/a.ts")), []);
+});
+test("no-dependency-cycles ignores devDependencies, which tests use both ways", async () => {
+  const repo = graphRepo("graph-dev-cycles", { "org/a": ["org.testing"] }, undefined, {
+    "packages/org/testing/package.json": manifest("org/testing", ["org.a"], "devDependencies"),
+  });
+  assert.deepEqual(await repo.messages("no-dependency-cycles"), []);
+});
+test("no-needlessly-public-packages reports packages only their parent uses", async () => {
+  const packages = {
+    "org/app": ["org.app.only", "org.app.shared", "org.app._marked", "org.app.tree"],
+    "org/app/_marked": [],
+    "org/app/only": [],
+    "org/app/sibling": ["org.app.only"],
+    "org/app/shared": [],
+    "org/app/unused": [],
+    // Marking a folder protects what is inside it, so a use of tree/leaf from outside counts for tree.
+    "org/app/tree": [],
+    "org/app/tree/leaf": [],
+    // Detached packages may not import protected ones.
+    "org/app/+entry": ["org.app.for-entry"],
+    "org/app/for-entry": [],
+    "org/other": ["org.app.shared", "org.app.tree.leaf", "org.app.sibling"],
+  };
+  const rule = "no-needlessly-public-packages";
+  const repo = graphRepo("graph-public", packages);
+  const messages = await repo.messages(rule);
+  assert.deepEqual(reportedFiles(repo, messages), ["packages/org/app/only/package.json"]);
+  assert.match(messages[0].message, /only packages inside @-\/org\.app use @-\/org\.app\.only: rename its folder to _only/);
+
+  const allowed = graphRepo("graph-public-allowed", packages, { publicPackages: ["org/app"] });
+  assert.deepEqual(await allowed.messages(rule), []);
+});
+test("no-needlessly-public-packages reports the outermost package of a tree", async () => {
+  const repo = graphRepo("graph-public-outermost", {
+    "org/app": ["org.app.tree"],
+    "org/app/tree": ["org.app.tree.leaf"],
+    "org/app/tree/leaf": [],
+  });
+  const messages = await repo.messages("no-needlessly-public-packages");
+  assert.deepEqual(reportedFiles(repo, messages), ["packages/org/app/tree/package.json"]);
+});
+test("no-needlessly-public-packages counts apps, crates and the root's own files as users", async () => {
+  const rule = "no-needlessly-public-packages";
+  const packages = {
+    "org/app": ["org.app.a", "org.app.b", "org.app.c"],
+    "org/app/a": [],
+    "org/app/b": [],
+    "org/app/c": [],
+  };
+  const repo = graphRepo("graph-public-users", packages, undefined, {
+    "apps/web/package.json": JSON.stringify({ name: "web", dependencies: { "@-/org.app.a": "workspace:*" } }),
+    "vite.config.ts": 'import config from "@-/org.app.b/config";\n',
+  });
+  // The root manifest lists packages to install them, which is not a use.
+  json(repo.file("package.json"), {
+    private: true,
+    type: "module",
+    workspaces: ["packages/*"],
+    devDependencies: { "@-/org.app.a": "workspace:*", "@-/org.app.c": "workspace:*" },
+  });
+  assert.deepEqual(reportedFiles(repo, await repo.messages(rule)), ["packages/org/app/c/package.json"]);
+
+  const crate = (name, dependencies = "") =>
+    `[package]\nname = "${name}"\nversion = "0.1.0"\n\n${dependencies}`;
+  const rust = graphRepo(
+    "graph-public-crates",
+    { "org/app": [], "org/app/a": [], "org/app/b": [], "org/other": [] },
+    undefined,
+    {
+      "Cargo.toml":
+        '[workspace]\nmembers = ["packages/org/**"]\n\n[workspace.dependencies]\nrenamed = { path = "packages/org/app/a", package = "org-app-a" }\norg-app-b = { path = "packages/org/app/b" }\n',
+      "packages/org/app/Cargo.toml": crate(
+        "org-app",
+        "[dependencies]\nrenamed = { workspace = true }\norg-app-b = { workspace = true }\n",
+      ),
+      "packages/org/app/a/Cargo.toml": crate("org-app-a"),
+      "packages/org/app/b/Cargo.toml": crate("org-app-b"),
+      "packages/org/other/Cargo.toml": crate(
+        "org-other",
+        "[target.'cfg(unix)'.dev-dependencies]\norg-app-b = { workspace = true }\n",
+      ),
+    },
+  );
+  assert.deepEqual(reportedFiles(rust, await rust.messages(rule)), ["packages/org/app/a/package.json"]);
+});
 
 test("no-unpackaged-files reports tracked paths with no package.json ancestor", async () => {
   const repo = layoutRoot("layout-unpackaged", {

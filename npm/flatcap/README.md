@@ -44,6 +44,8 @@ Run it from a task, a Git hook or CI; in a Vite+ workspace, add it to the task t
 | `componentRoots`         | `[packagesDir]`               | Trees where `components/` folders group packages, e.g. `["apps", "packages", "www"]`.    |
 | `componentFolders`       | `["components", "_components"]` | Names of those grouping folders.                                                       |
 | `allowUnpackagedPaths`   | `[]`                          | Paths, relative to `rootDir`, that may hold files outside any package, while migrating.  |
+| `publicPackages`         | `[]`                          | Package paths, each with everything below it, that are public on purpose even when only their parent uses them. |
+| `allowDependencyCycles`  | `[]`                          | Package paths, each with everything below it, left out of `no-dependency-cycles`, while migrating. |
 
 `--settings '<json>'` or `--settings @file.json` replaces the field for one run.
 
@@ -77,14 +79,16 @@ Findings in code are suppressed with `// oxlint-disable…` or `// eslint-disabl
 | `flatcap/no-unpackaged-files`                | Every file under `packagesDir` belongs to a package.                                    |
 | `flatcap/component-packages`                 | `components/` folders group packages and are not packages themselves.                   |
 | `flatcap/no-relative-imports`                | No relative imports outside `__tests__/`.                                               |
-| `flatcap/no-encapsulation-violating-imports` | `_` and `__` packages are imported only from inside their parent.                       |
+| `flatcap/no-encapsulation-violating-imports` | `_` packages are imported only from inside their parent.                                |
+| `flatcap/no-needlessly-public-packages`      | A package that only its parent's tree uses is marked `_`.                               |
+| `flatcap/no-dependency-cycles`               | Packages do not depend on each other in a cycle.                                        |
 | `flatcap/no-workspace-import-bypass`         | Imports go through a package's public exports, never past its boundary.             |
 | `flatcap/no-undeclared-dependencies`         | Every imported package is a declared dependency.                                        |
 | `flatcap/no-unresolved-imports`              | `#` imports and package subpaths resolve.                                               |
 | `flatcap/no-export-from-private-file`        | Underscore script files export nothing.                                                 |
 | `flatcap/public-entrypoints`                 | `+` entrypoints only re-export `#imports`.                                              |
 | `flatcap/no-cross-package-reexports`         | A package never re-exports another package; only npm wrappers do.                       |
-| `flatcap/private-script-files`               | `_name` scripts have a shebang, the executable bit and a `bin` entry.                   |
+| `flatcap/private-script-files`               | `_name` and `__name` scripts have a shebang and the executable bit.                     |
 | `flatcap/generated-files`                    | Dash-prefixed files say they are generated, and generated files are dash-prefixed.      |
 
 ### Conventions
@@ -97,10 +101,20 @@ Code stays beside its manifest. Nested packages, `__tests__/`, `@assets/`, `gene
 public export tree are supported. Tests may use relative imports within their owning package; they still respect
 dependency declarations and package boundaries. Asset, generated, and dot folders skip file and import conventions.
 
-`_` package segments protect a subtree to its parent scope. `__` segments restrict consumption to the parent package.
-Descendant implementation packages can own their own nested helpers; sibling packages cannot bypass an outer private
-boundary using a deeper `_` segment. A detached package, including its descendants, cannot consume protected or
-private packages. Self-imports are allowed.
+`_` package segments protect a subtree to its parent scope, and every `_` segment on the way to a package applies. A
+detached package, including its descendants, cannot consume protected packages. Self-imports are allowed. A leading `__`
+marks a script file with no `bin` entry and never a folder: `package-name` reports a package in a `__` folder, which
+stays protected like `_` until it is renamed. Names such as `__tests__` and `__mocks__` are exempt.
+
+`no-needlessly-public-packages` reports a public package nested directly in another package when everything that depends
+on it, or on a package inside it, is inside that parent. Dependents are read from every tracked `package.json` and
+`Cargo.toml`, and from imports in files the root package owns, such as `vite.config.ts`; the root's own dependency list
+is not a use, since it often only installs packages. Uses flatcap cannot read, such as a Gradle project, do not count:
+list those packages in `publicPackages`. A package with no dependents is not reported.
+
+`no-dependency-cycles` reports each group of packages that reach each other through `dependencies`, `peerDependencies`
+or `optionalDependencies` once, with its shortest cycle. `devDependencies` are left out, and Cargo already rejects cycles
+between crates. Both rules check the whole workspace, so they run when the workspace root is checked.
 
 Import checks cover static imports, re-exports, dynamic string imports (including constant templates), `require`,
 `require.resolve`, TypeScript import types, and import-equals. They follow `#` aliases, check declared dependencies,
@@ -114,10 +128,10 @@ npm wrappers under `packages/com/npmjs` may re-export their upstream package wit
 re-exports another package: `no-cross-package-reexports` reports `export … from` a package (directly or through a `#`
 alias that names one) and `export { x }`, `export default x`, `export const y = x.z` or `export type Y = X` where `x`
 or `X` is imported from another package. Import each name from the package that defines it instead. A package's own
-`_` and `__` descendants count as part of it: only it may import them, so it may re-export them.
+`_` descendants count as part of it: nothing outside it may import them, so it may re-export them.
 
 An underscore script needs a shebang and executable permission (not checked on Windows); `_build.ts` also needs a
-matching `bin._build` entry. A dash prefix marks a generated source file (`-types.ts`): `generated-files` requires
+matching `bin._build` entry, and `__build.ts` must not have one (`package-manifest` checks both). A dash prefix marks a generated source file (`-types.ts`): `generated-files` requires
 every dash-prefixed file to open with a comment that says it is generated (`// Generated by <tool>. Do not edit.`,
 `// @generated`), and every file that opens with such a comment to be dash-prefixed.
 
@@ -147,7 +161,7 @@ do not use `tests/`, `benches/`, `examples/` or `crates/` directories. `package-
   `[workspace].exclude` is exempt from the root members and dependencies requirements, and resolves `workspace = true`
   against its own table. A package with `[workspace]` that is not excluded, or an excluded package without one, is an
   error that says how to fix it.
-- **Privacy:** `_` / `__` and detached-package restrictions apply to `workspace = true` dependencies on Flatcap
+- **Privacy:** `_` and detached-package restrictions apply to `workspace = true` dependencies on Flatcap
   crates, through `package =` renames.
 - **Manifest:** Rust packages may omit TypeScript `imports` and a root `exports` entry.
 

@@ -3,6 +3,7 @@
 pub mod directives;
 pub mod facts;
 pub mod generated;
+pub mod graph;
 pub mod json;
 pub mod layout;
 pub mod manifest;
