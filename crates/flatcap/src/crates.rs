@@ -1103,10 +1103,20 @@ impl Planner<'_> {
         );
         let mut out = self.library_manifest(&shared.name, &about);
         self.dependency_sections(index, &mut out);
-        if self.workspace_table("lints").is_some() {
-            section(&mut out, "[lints]", inherit().as_object().unwrap());
-        }
+        self.lints(None, &mut out);
         out
+    }
+
+    /// The `[lints]` table: what the package gives, else the workspace's. Cargo warns about a crate that
+    /// says nothing about the workspace's lints, so one that leaves them out gets an empty table.
+    fn lints(&self, given: Option<&Value>, out: &mut String) {
+        let shared = self.workspace_table("lints").is_some();
+        match given {
+            Some(Value::Object(lints)) => section(out, "[lints]", lints),
+            Some(Value::Null) if shared => section(out, "[lints]", &Map::new()),
+            _ if shared => section(out, "[lints]", inherit().as_object().unwrap()),
+            _ => {}
+        }
     }
 
     /// The crates that re-export one package of a shared crate, under the package's own crate name.
@@ -1139,6 +1149,7 @@ impl Planner<'_> {
                 "[dependencies]",
                 &Map::from_iter([(shared.name.clone(), spec)]),
             );
+            self.lints(None, &mut manifest);
             let dir = package.info.dir.clone();
             let folder = self.crates_dir.join(&package.crate_name);
             self.write(&dir, folder.join("lib.rs"), library);
@@ -1220,14 +1231,7 @@ impl Planner<'_> {
         }
         let crate_index = package.crate_index;
         self.dependency_sections(crate_index, &mut out);
-        match cargo.get("lints") {
-            Some(Value::Null) => {}
-            Some(Value::Object(lints)) => section(&mut out, "[lints]", lints),
-            _ if self.workspace_table("lints").is_some() => {
-                section(&mut out, "[lints]", inherit().as_object().unwrap());
-            }
-            _ => {}
-        }
+        self.lints(cargo.get("lints"), &mut out);
         out
     }
 

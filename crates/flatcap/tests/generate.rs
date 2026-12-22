@@ -704,13 +704,21 @@ fn a_package_that_reaches_itself_is_refused_unless_only_tests_do() {
     );
     let link = |table: &str| {
         let manifest = format!("[package]\nname = \"link\"\nedition = \"2024\"\n\n[{table}]\norg-example-a = {{ path = \"../../crates/org-example-a\" }}\n");
+        let code = match table {
+            "dependencies" => "use org_example_a as _;\n",
+            _ => "#[cfg(test)]\nuse org_example_a as _;\n",
+        };
         write(root, "apps/link/Cargo.toml", &manifest);
-        write(root, "apps/link/src/lib.rs", "");
+        write(root, "apps/link/src/lib.rs", code);
     };
     let a = |table: &str| {
         let mut cargo = json!({});
         cargo[table] = json!({ "link": "catalog:" });
-        package(root, "a", cargo, &[("+.rs", "")]);
+        let code = match table {
+            "dependencies" => "use link as _;\n",
+            _ => "#[cfg(test)]\nuse link as _;\n",
+        };
+        package(root, "a", cargo, &[("+.rs", code)]);
     };
     package(root, "a/b", json!({}), &[("+.rs", "")]);
     a("dependencies");
@@ -788,6 +796,34 @@ fn a_package_for_other_platforms_can_share_a_crate() {
     assert!(read("packages/org/example/b/-packages.rs").contains(&format!("#[cfg({other})]\n")));
     assert!(read("crates/org-example-a-gated/lib.rs").contains(&format!("#[cfg({other})]\n")));
     cargo(root, &["check", "--workspace", "--tests"]);
+}
+
+#[test]
+fn every_crate_says_what_it_does_with_the_workspace_lints() {
+    let dir = root();
+    let root = dir.path();
+    package(root, "a", json!({}), &[("+.rs", "")]);
+    package(root, "a/b", json!({}), &[("+.rs", "")]);
+    let mut bin = uses(&["a.b"]);
+    bin["bin"] = json!([{ "name": "bin", "path": "_bin.rs" }]);
+    bin["lints"] = Value::Null;
+    package(
+        root,
+        "bin",
+        bin,
+        &[("+.rs", WIRING), ("_bin.rs", "fn main() {}\n")],
+    );
+    generate(root);
+    let end = |name: &str| {
+        let manifest = root.join(format!("crates/org-example-{name}/Cargo.toml"));
+        let text = fs::read_to_string(manifest).unwrap();
+        text.split_once("[lints]\n").unwrap().1.to_string()
+    };
+    // Several packages, one package under its own name, and one that leaves the lints out.
+    assert_eq!(end("a-layer1"), "workspace = true\n");
+    assert_eq!(end("a-b"), "workspace = true\n");
+    assert_eq!(end("bin"), "");
+    cargo(root, &["check", "--workspace"]);
 }
 
 #[test]
