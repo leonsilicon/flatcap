@@ -173,7 +173,7 @@ fn module_files_of(root: &Root, plan: &Plan) -> HashMap<PathBuf, Place> {
             let package = &plan.packages[index];
             let library = package.entry.iter().map(move |entry| {
                 let (files, sure) = module_files(root.disk, entry);
-                let place = |(file, depth)| (file, Some(depth).filter(|_| sure), depth);
+                let place = |(file, depth)| (file, sure.then_some(depth), depth);
                 (index, Some(index), files.into_iter().map(place).collect())
             });
             let targets = package.target_files().into_iter().map(move |target| {
