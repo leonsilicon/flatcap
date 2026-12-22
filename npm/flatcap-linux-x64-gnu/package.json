@@ -1,6 +1,6 @@
 {
   "name": "flatcap-linux-x64-gnu",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "The flatcap binary for linux (x64, glibc)",
   "homepage": "https://github.com/leonsilicon/flatcap#readme",
   "bugs": "https://github.com/leonsilicon/flatcap/issues",
