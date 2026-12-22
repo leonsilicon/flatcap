@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use flatcap::{
-    check, crates, list_files, paths, resolve, settings::Config, Report, Request, Rules,
+    check, crates, fix, list_files, paths, resolve, settings::Config, Report, Request, Rules,
 };
 use ignore::overrides::OverrideBuilder;
 use std::io::{BufWriter, Write};
@@ -83,6 +83,9 @@ struct Args {
     /// Print the files that would be checked, one per line, and exit.
     #[arg(long)]
     list_files: bool,
+    /// Make every edit that settles a finding without changing what the code does, then report what is left.
+    #[arg(long, conflicts_with = "list_files")]
+    fix: bool,
 }
 
 /// The configuration: `--settings` when given, else the `flatcap` field of `<cwd>/package.json`, else
@@ -250,7 +253,10 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         });
         return Ok(ExitCode::SUCCESS);
     }
-    let report = pool.install(|| check(&request));
+    let report = pool.install(|| match args.fix {
+        true => check_and_fix(&request),
+        false => check(&request),
+    });
     for (file, reason) in &report.skipped {
         eprintln!("flatcap: skipped {} ({reason})", file.display());
     }
@@ -266,6 +272,27 @@ fn run(args: &Args) -> Result<ExitCode, String> {
     }
     // Everything is printed; the operating system frees memory faster than destructors do.
     std::process::exit(if report.findings.is_empty() { 0 } else { 1 });
+}
+
+/// Checks and edits until there is nothing left to edit, and returns the last report.
+fn check_and_fix(request: &Request) -> Report {
+    let (mut edits, mut files) = (0, 0);
+    let mut report = check(request);
+    // An edit inside another waits for the next round.
+    for _ in 0..10 {
+        let applied = fix::apply(&report.findings);
+        for (file, reason) in &applied.failed {
+            eprintln!("flatcap: left {} as it was: {reason}", file.display());
+        }
+        if applied.edits == 0 {
+            break;
+        }
+        edits += applied.edits;
+        files = files.max(applied.files);
+        report = check(request);
+    }
+    eprintln!("flatcap: made {edits} edits in {files} files");
+    report
 }
 
 /// Writes to standard output. A reader that stops early, such as `head`, is not an error.
@@ -305,8 +332,13 @@ fn summary(report: &Report) -> String {
     let crates =
         (report.crates > 0 || files.is_none()).then(|| format!("{} Rust crates", report.crates));
     let checked: Vec<String> = files.into_iter().chain(crates).collect();
+    let fixable = report.findings.iter().filter(|f| f.fix.is_some()).count();
+    let fixable = match fixable {
+        0 => String::new(),
+        _ => format!("; --fix settles {fixable} of them"),
+    };
     format!(
-        "{} findings in {}",
+        "{} findings in {}{fixable}",
         report.findings.len(),
         checked.join(" and ")
     )

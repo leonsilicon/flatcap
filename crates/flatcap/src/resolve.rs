@@ -1024,6 +1024,41 @@ impl<'v> Places<'v> {
     }
 }
 
+/// The files that `mod` items lead to from a crate root, each with how many modules below the root it is,
+/// and whether every one of them could be followed.
+pub(crate) fn module_files(disk: &Disk, root: &Path) -> (Vec<(PathBuf, usize)>, bool) {
+    let mut files = Vec::new();
+    let mut sure = true;
+    let mut seen = HashSet::new();
+    let mut open = vec![(
+        Visit {
+            path: root.to_path_buf(),
+            owns_directory: true,
+            test: false,
+            conditional: false,
+        },
+        0,
+    )];
+    while let Some((visit, depth)) = open.pop() {
+        if depth > 64 || !seen.insert((visit.clone(), depth)) {
+            sure &= depth <= 64;
+            continue;
+        }
+        read_text(&visit.path, |text| {
+            let scan = scan(text);
+            sure &= !scan.unsure;
+            let places = Places::new(&visit, &scan);
+            for module in &scan.mods {
+                let around = std::iter::successors(module.inside, |at| scan.inlines[*at].inside);
+                let below = depth + around.count() + 1;
+                open.extend(places.file(disk, &visit, module).map(|next| (next, below)));
+            }
+        });
+        files.push((visit.path, depth));
+    }
+    (files, sure)
+}
+
 impl<'a> FirstPass<'a> {
     fn new(workspace: &'a Workspace<'a>, options: &'a Options, package: &'a Package) -> Self {
         FirstPass {
@@ -1446,6 +1481,7 @@ pub fn check(disk: &Disk, roots: &[PathBuf], options: &Options) -> Report {
                     end_column,
                     start: item.span.start as u32,
                     end: item.span.end as u32,
+                    fix: None,
                 }
             };
             items.iter().map(finding).collect::<Vec<_>>()

@@ -8,6 +8,7 @@ pub mod crates;
 pub mod directives;
 pub mod disk;
 pub mod facts;
+pub mod fix;
 pub mod generated;
 pub mod graph;
 pub mod json;
@@ -53,6 +54,8 @@ pub struct Finding {
     /// Byte offsets into the file, which is what Oxlint reports.
     pub start: u32,
     pub end: u32,
+    #[serde(skip)]
+    pub fix: Option<fix::Fix>,
 }
 
 /// Line and UTF-16 column (both 1-based) of a byte offset, as ESLint reports them.
@@ -395,6 +398,7 @@ fn finding_about(
         end_column: 1,
         start: 0,
         end: 0,
+        fix: None,
     }
 }
 
@@ -662,6 +666,7 @@ fn source_findings(source: &rules::Source, facts: &facts::Facts) -> Vec<Finding>
                 end_column,
                 start: d.start,
                 end: d.end,
+                fix: None,
             }
         })
         .collect()

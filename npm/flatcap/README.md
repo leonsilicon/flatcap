@@ -10,6 +10,7 @@ npm install --save-dev flatcap
 npx flatcap check                      # check the working directory
 npx flatcap check packages apps        # check some paths
 npx flatcap check --format json        # machine-readable findings
+npx flatcap check --fix                # settle what can be settled without a decision
 ```
 
 Exit status is `1` when there are findings, `0` when there are none, and `2` for a usage or installation error.
@@ -62,6 +63,7 @@ Run it from a task, a Git hook or CI; in a Vite+ workspace, add it to the task t
 | `--rule <name>`              | Report only this rule, with or without `flatcap/`. Repeatable. `rust-resolve` selects the four Rust name-resolution rules, and then no JavaScript or TypeScript is read. |
 | `--target <triple \| host>`   | For the Rust name-resolution rules, leave out code that only other platforms compile.        |
 | `--no-tests`                 | For the Rust name-resolution rules, leave out test, bench and example targets and `#[cfg(test)]` code. |
+| `--fix`                      | Make every edit that settles a finding without changing what the code does, then report what is left ([Fixing Rust code](#fixing-rust-code)). |
 | `--list-files`               | Print the files that would be checked and exit.                                              |
 
 Files are found with `.gitignore` honoured, from the workspace root down; `node_modules` and `.git` are skipped, and
@@ -215,8 +217,10 @@ A package is a crate alone only where Rust or Cargo leaves no choice. The reason
 - it has a `build.rs`, an exported macro, optional or build dependencies, or any `cargo` key
   other than `dependencies`, `dev-dependencies` and `target`;
 - another package lists it as an optional dependency;
+- a build script or procedural macro uses it, also through other packages: Cargo compiles it once more for those;
 - its `+.rs` starts with a `#![cfg(…)]` that asks for `test` or a feature, which are settings of one crate;
-- its tests use a package that depends on it.
+- its `+.rs` has an attribute that Rust accepts only at the root of a crate, such as `#![recursion_limit]` or `#![no_std]`;
+- its tests use a package that depends on it, or list the package itself to turn on its features.
 
 A crate with one package has that package's name. One with several is named after the outermost package and counted
 from the bottom, such as `org-example-frame-layer1`, and has a generated `lib.rs` with a module for each. Code that can
@@ -233,9 +237,12 @@ mod step;
 pub use step::step;
 ```
 
+The entry file can re-export a package as a whole, as in `pub use org_example_clock as clock;`: that line of
+`-packages.rs` is then a `pub use`.
+
 So no Rust code changes when a package moves to another crate. A package keeps its private names from the others in its
 crate, because each is a module and rustc checks it. A package that is only for some platforms starts its `+.rs` with
-`#![cfg(…)]`, and flatcap repeats that condition on every `use` of it.
+`#![cfg(…)]`. On the others it is there but empty, as a crate would be.
 
 **Setup.** The root `Cargo.toml` stays as it is, with `members = ["crates/*"]` for the packages. Crates outside
 `packagesDir` depend on a package with `path = "…/crates/<crate>"`. Run `flatcap generate` after installing and before
@@ -253,13 +260,39 @@ ignore them:
 | `--check`                    | Write nothing. List the generated files that are missing or out of date, and exit with 1 if there are any. |
 | `--settings`, `--cwd`        | As for `flatcap check`.                                                                      |
 
-Cargo runs tests and build scripts, and sets `CARGO_MANIFEST_DIR`, in the folder of the manifest. That is
-`crates/<crate>` and not the package, so name files relative to the source file, with `include_str!` or `file!`.
+**Folders.** A `build.rs` runs in the folder of its package, as before, and `CARGO_MANIFEST_DIR` in its environment is
+that folder: flatcap writes a small build script to `crates/<crate>` that starts it there, so it needs a `pub fn main`.
+Tests run in the folder of the manifest, which is `crates/<crate>` and not the package, and that is also what
+`env!("CARGO_MANIFEST_DIR")` says. Every crate is as far from the root, so a path to the package from there is right
+whichever crate it is in: `concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/org/example/clock")`.
 
 `rust-packages` reports a `cargo` field that cannot be generated from, packages that depend on each other, and stale
 files. A package with its own `Cargo.toml` is reported unless that is a standalone workspace. `movable-rust-packages`
 reports what rustc accepts only because of the crate a package is in now: `crate::`, `pub(crate)`, a `super::` that
-leaves the package, a crate or package it does not list, an `impl` for another package's type, and `CARGO_*` variables.
+leaves the package, a crate or package it does not list, an `impl` for another package's type, `CARGO_*` variables, and
+a `pub use` of a whole package outside the entry file. It reports `env!("CARGO_MANIFEST_DIR")` without such a path in every Rust
+file of a package, `build.rs` and tests included, and a path that leads nowhere because a package moved.
+
+#### Fixing Rust code
+
+`flatcap check --fix` makes the edits of these two rules that need no decision:
+
+| Written                                   | Becomes, two modules below the package          |
+| ----------------------------------------- | ----------------------------------------------- |
+| `crate::state::Account`                   | `super::super::state::Account`                  |
+| `org_example_clock::now()`                | `super::super::org_example_clock::now()`        |
+| `pub(crate) fn`                           | `pub(in super::super) fn`, or no `pub` in the entry file |
+| `#[serde(with = "crate::codec")]`         | `#[serde(with = "super::super::codec")]`       |
+| no `include!("-packages.rs");`            | that line, above the first item of the entry file |
+| `use org_example_clock::{self, now};` in the entry file | `use org_example_clock::{now};`, because `-packages.rs` brings in the package |
+| `env!("CARGO_MANIFEST_DIR")`               | `concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/org/example/clock")` |
+| `fn main` in `build.rs`                   | `pub fn main`                                   |
+
+Each name keeps its meaning and each item stays visible to the same code. How far up a package is follows from the `mod`
+items that lead to a file, `#[path]` included. A finding is only reported, and its code left alone, where that is not
+certain: in a `macro_rules!` definition, in a generated file, and in a file that nothing includes, that is a module at two
+depths, or that a test, binary or other package compiles too. Run `cargo fmt` afterwards, which sorts the changed `use`
+lines, and `flatcap generate`.
 
 ### Rust name resolution
 

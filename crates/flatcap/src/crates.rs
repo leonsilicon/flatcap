@@ -10,6 +10,7 @@
 //! sharing it, and a `-packages.rs` beside a package's entry file that names the packages it lists.
 
 use crate::disk::{Disk, Kind, PackageInfo};
+use crate::fix::Fix;
 use crate::graph::{cyclic_groups, shortest_cycle};
 use crate::layout::{trim_slashes, under_prefix};
 use crate::modules::rust_files;
@@ -111,7 +112,8 @@ pub struct RustPackage {
     pub entry: Option<PathBuf>,
     /// What the entry file's `#![cfg(…)]` lines ask for, without which its module is not there.
     cfg: Vec<String>,
-    build_script: bool,
+    /// Its own build script. Cargo runs a generated one, which runs this.
+    pub build_script: Option<PathBuf>,
     /// The outermost Rust package around it, or itself.
     tree: usize,
     /// Why it cannot share a crate, if it cannot.
@@ -132,7 +134,18 @@ impl RustPackage {
             .iter()
             .any(|key| self.cargo.contains_key(*key))
             || self.deps.iter().any(|dep| dep.table == Table::Build)
-            || self.build_script
+            || self.build_script.is_some()
+    }
+
+    /// The entry files of its build script, binaries, tests, benches and examples.
+    pub fn target_files(&self) -> Vec<PathBuf> {
+        let script = self.build_script.clone();
+        let targets = ["bin", "test", "bench", "example"]
+            .iter()
+            .filter_map(|key| self.cargo.get(*key)?.as_array())
+            .flatten()
+            .filter_map(|target| Some(resolve(&self.info.dir, target.get("path")?.as_str()?)));
+        script.into_iter().chain(targets).collect()
     }
 
     /// Its module's name in a shared crate: the library name, without the double underscore that rustc's
@@ -170,6 +183,7 @@ pub struct Problem {
     /// The package it is about, or the workspace root.
     pub dir: PathBuf,
     pub message: String,
+    pub fix: Option<Fix>,
 }
 
 /// Everything flatcap would generate for a workspace.
@@ -198,6 +212,19 @@ impl Plan {
                 Source::External(_) => None,
             })
             .collect()
+    }
+
+    /// Whether a package's entry file has to take in its wiring. Which packages share a crate can change with
+    /// any dependency, so this goes by what may happen, and not by what is so now.
+    pub fn needs_wiring(&self, index: usize) -> bool {
+        let package = &self.packages[index];
+        package.deps.iter().any(|dep| match dep.source {
+            Source::Package(target) if dep.table != Table::Build => {
+                package.alone.is_none()
+                    || (self.packages[target].alone.is_none() && !package.has_other_targets())
+            }
+            _ => false,
+        })
     }
 
     /// The outside crates a package lists, as Rust code names them.
@@ -261,6 +288,7 @@ pub fn plan_workspace(settings: &Settings, cwd: &Path) -> Option<Plan> {
         .extend(disk.take_unread().into_iter().map(|dir| Problem {
             message: format!("{} cannot be read", root.relative(&dir)),
             dir: root.dir.clone(),
+            fix: None,
         }));
     Some(plan)
 }
@@ -312,6 +340,7 @@ impl Planner<'_> {
         self.plan.problems.push(Problem {
             dir: dir.to_path_buf(),
             message,
+            fix: None,
         });
     }
 
@@ -353,7 +382,7 @@ impl Planner<'_> {
                 cargo,
                 cfg: entry.as_deref().map(entry_conditions).unwrap_or_default(),
                 entry,
-                build_script: self.root.disk.has_file(&info.dir, "build.rs"),
+                build_script: None,
                 tree: 0,
                 alone: None,
                 crate_index: 0,
@@ -478,6 +507,19 @@ impl Planner<'_> {
                         }
                         let source = if local {
                             match by_name.get(name) {
+                                // Its own integration tests can want features that nothing else turns on.
+                                Some(target) if *target == index && table == Table::Dev => {
+                                    let own = self.plan.packages[index].crate_name.clone();
+                                    let mut spec = spec;
+                                    spec.insert("path".to_string(), Value::String(".".to_string()));
+                                    deps.push(Dep {
+                                        table,
+                                        platform: platform.map(str::to_owned),
+                                        source: Source::External(own),
+                                        spec,
+                                    });
+                                    continue;
+                                }
                                 Some(target) if *target == index => {
                                     problems.push(format!(
                                         "cargo.{table_key} lists the package itself"
@@ -531,6 +573,14 @@ impl Planner<'_> {
                 }
             }
             self.plan.packages[index].deps = deps;
+            let build = cargo
+                .get("package")
+                .and_then(|package| package.get("build"));
+            self.plan.packages[index].build_script = match build {
+                Some(Value::String(path)) => Some(resolve(&info.dir, path)),
+                Some(Value::Bool(false) | Value::Null) => None,
+                _ => Some(info.dir.join("build.rs")).filter(|path| self.root.disk.is_file(path)),
+            };
             for message in problems {
                 self.problem(&info.dir, message);
             }
@@ -676,18 +726,23 @@ impl Planner<'_> {
         {
             return Some(format!("it sets cargo.{key}"));
         }
-        if package.build_script {
+        if package.build_script.is_some() {
             return Some("it has a build.rs".to_string());
         }
         // `test` and features are settings of one crate, so another crate cannot repeat the condition.
         if let Some(name) = package.cfg.iter().find_map(|cfg| crate_setting(cfg)) {
             return Some(format!("its #![cfg] asks for {name}"));
         }
+        if let Some(name) = package.entry.as_deref().and_then(crate_attribute) {
+            return Some(format!("it sets #![{name}]"));
+        }
         let listed = package.deps.iter().find_map(|dep| {
             if dep.table == Table::Build {
                 Some("it has build dependencies".to_string())
             } else if dep.spec.get("optional") == Some(&Value::Bool(true)) {
                 Some("it has optional dependencies".to_string())
+            } else if matches!(&dep.source, Source::External(name) if *name == package.crate_name) {
+                Some("its tests list it, with features of its own".to_string())
             } else {
                 None
             }
@@ -748,6 +803,23 @@ impl Planner<'_> {
         }
     }
 
+    /// The packages a dependency leads to, and whether only through a crate outside packagesDir.
+    fn reached(&self, dep: &Dep) -> Vec<(usize, bool)> {
+        let key = match &dep.source {
+            Source::Package(target) => return vec![(*target, false)],
+            Source::External(key) => key,
+        };
+        let renamed = |spec: &toml::Value| Some(spec.get("package")?.as_str()?.to_string());
+        let name = dep
+            .spec
+            .get("package")
+            .and_then(|name| Some(name.as_str()?.to_string()))
+            .or_else(|| renamed(self.workspace_table("dependencies")?.get(key)?))
+            .unwrap_or_else(|| key.clone());
+        let packages = self.outside.get(&name).into_iter().flatten();
+        packages.map(|target| (*target, true)).collect()
+    }
+
     /// The packages each package needs, and whether only through a crate outside packagesDir. `dev` adds those
     /// of its tests.
     fn needs(&self, dev: bool) -> Vec<BTreeMap<usize, bool>> {
@@ -757,31 +829,41 @@ impl Planner<'_> {
             .map(|package| {
                 let mut out = BTreeMap::new();
                 for dep in package.deps.iter().filter(|d| dev || d.table != Table::Dev) {
-                    match &dep.source {
-                        Source::Package(target) => {
-                            out.insert(*target, false);
-                        }
-                        Source::External(key) => {
-                            let renamed = |spec: &toml::Value| {
-                                Some(spec.get("package")?.as_str()?.to_string())
-                            };
-                            let name = dep
-                                .spec
-                                .get("package")
-                                .and_then(|name| Some(name.as_str()?.to_string()))
-                                .or_else(|| {
-                                    renamed(self.workspace_table("dependencies")?.get(key)?)
-                                })
-                                .unwrap_or_else(|| key.clone());
-                            for target in self.outside.get(&name).into_iter().flatten() {
-                                out.entry(*target).or_insert(true);
-                            }
-                        }
+                    for (target, outside) in self.reached(dep) {
+                        *out.entry(target).or_insert(true) &= outside;
                     }
                 }
                 out
             })
             .collect()
+    }
+
+    /// Cargo compiles what a build script or procedural macro uses once more, for the machine that builds and
+    /// with only the features asked for there. A crate shared with others would take those along.
+    fn separate_build_time_packages(&mut self, edges: &[Vec<usize>]) {
+        let mut queue: Vec<(usize, usize)> = Vec::new();
+        for (index, package) in self.plan.packages.iter().enumerate() {
+            let library = package.cargo.get("lib");
+            let is_macro =
+                library.and_then(|lib| lib.get("proc-macro")) == Some(&Value::Bool(true));
+            let deps = package.deps.iter().filter(|dep| match dep.table {
+                Table::Build => true,
+                Table::Dev => false,
+                Table::Normal => is_macro,
+            });
+            queue.extend(
+                deps.flat_map(|dep| self.reached(dep))
+                    .map(|(target, _)| (target, index)),
+            );
+        }
+        let mut seen = HashSet::new();
+        while let Some((index, user)) = queue.pop() {
+            if seen.insert(index) {
+                queue.extend(edges[index].iter().map(|target| (*target, user)));
+                let reason = format!("{} uses it at build time", self.plan.packages[user].name());
+                self.plan.packages[index].alone.get_or_insert(reason);
+            }
+        }
     }
 
     /// Gives every package its crate; false when packages depend on each other, which leaves no layers.
@@ -860,6 +942,7 @@ impl Planner<'_> {
                 .get_or_insert("its tests use a crate that depends on it".to_string());
         }
 
+        self.separate_build_time_packages(&edges);
         let layers = self.layers(&needs);
         let mut shared: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
         for (index, package) in self.plan.packages.iter().enumerate() {
@@ -1054,11 +1137,18 @@ impl Planner<'_> {
                     .iter()
                     .map(|member| {
                         let package = &self.plan.packages[*member];
-                        format!(
-                            "\n#[path = \"{}\"]\npub mod {};\n",
-                            relative(&folder, package.entry.as_ref().unwrap()),
-                            package.module_name()
-                        )
+                        let entry = relative(&folder, package.entry.as_ref().unwrap());
+                        let name = package.module_name();
+                        // Where its #![cfg] is not met, a crate is empty but a module is not there at all.
+                        let empty = match package.cfg.as_slice() {
+                            [] => String::new(),
+                            [only] => format!("\n#[cfg(not({only}))]\npub mod {name} {{}}\n"),
+                            many => format!(
+                                "\n#[cfg(not(all({})))]\npub mod {name} {{}}\n",
+                                many.join(", ")
+                            ),
+                        };
+                        format!("\n#[path = \"{entry}\"]\npub mod {name};\n{empty}")
                     })
                     .collect();
                 // A blank line between items keeps rustfmt from reordering them.
@@ -1066,6 +1156,9 @@ impl Planner<'_> {
                 self.write(&dir, folder.join("lib.rs"), library);
                 self.shared_manifest(index)
             } else {
+                if let Some(script) = self.plan.packages[members[0]].build_script.clone() {
+                    self.write_build_script(members[0], &script);
+                }
                 self.manifest(members[0])
             };
             self.write(&dir, folder.join("Cargo.toml"), manifest);
@@ -1127,13 +1220,8 @@ impl Planner<'_> {
             if !shared.shared() {
                 continue;
             }
-            let cfg: String = package
-                .cfg
-                .iter()
-                .map(|cfg| format!("#[cfg({cfg})]\n"))
-                .collect();
             let library = format!(
-                "// {NOTICE}. Do not edit.\n\n{cfg}#[allow(unused_imports)]\npub use ::{}::{}::*;\n",
+                "// {NOTICE}. Do not edit.\n\n#[allow(unused_imports)]\npub use ::{}::{}::*;\n",
                 shared.lib_name(),
                 package.module_name()
             );
@@ -1173,8 +1261,8 @@ impl Planner<'_> {
         for (key, value) in self.inherited() {
             table.entry(key).or_insert(value);
         }
-        if package.build_script {
-            table.insert("build".into(), up("build.rs"));
+        if package.build_script.is_some() {
+            table.insert("build".into(), Value::String("build.rs".to_string()));
         }
         for (key, value) in own.into_iter().flatten() {
             match (key.as_str(), value) {
@@ -1182,7 +1270,8 @@ impl Planner<'_> {
                 (_, Value::Null) => {
                     table.shift_remove(key);
                 }
-                ("build" | "readme" | "license-file", Value::String(path)) => {
+                ("build", Value::String(_)) => {}
+                ("readme" | "license-file", Value::String(path)) => {
                     table.insert(key.clone(), up(path));
                 }
                 _ => {
@@ -1352,6 +1441,32 @@ impl Planner<'_> {
             .collect()
     }
 
+    /// Cargo runs a build script in the folder of Cargo.toml, and takes the paths it prints from there. The
+    /// package's own script opens files beside itself, so the generated one starts it again in its folder.
+    fn write_build_script(&mut self, index: usize, script: &Path) {
+        let package = &self.plan.packages[index];
+        let dir = package.info.dir.clone();
+        let folder = self.crates_dir.join(&package.crate_name);
+        if let Some(fix) = private_main(script) {
+            let message = format!(
+                "{} must have a pub fn main, because the generated build script calls it",
+                file_name(script)
+            );
+            self.plan.problems.push(Problem {
+                dir: dir.clone(),
+                message,
+                fix: Some(fix),
+            });
+        }
+        let up = segments(&relative(&self.root.dir, &folder)).count();
+        let text = BUILD_SCRIPT
+            .replace("{NOTICE}", NOTICE)
+            .replace("{SCRIPT}", &relative(&folder, script))
+            .replace("{UP}", &up.to_string())
+            .replace("{FOLDER}", &relative(&self.root.dir, &dir));
+        self.write(&dir, folder.join("build.rs"), text);
+    }
+
     fn write_wiring(&mut self) {
         let packages = &self.plan.packages;
         let mut files = Vec::new();
@@ -1360,32 +1475,24 @@ impl Planner<'_> {
             let Some(entry) = &package.entry else {
                 continue;
             };
-            // Which packages share a crate can change with any dependency, so the code never relies on it: this
-            // asks what may happen, not what is so now.
-            let needed = package.deps.iter().any(|dep| match dep.source {
-                Source::Package(target) if dep.table != Table::Build => {
-                    package.alone.is_none()
-                        || (packages[target].alone.is_none() && !package.has_other_targets())
-                }
-                _ => false,
-            });
-            if !declares_wiring(entry) {
-                if needed {
+            let code = read_entry_file(entry);
+            if !code.wired {
+                if self.plan.needs_wiring(index) {
                     let message = format!(
                         "{} must have the line include!(\"{WIRING_FILE}\");",
                         file_name(entry)
                     );
-                    problems.push((package.info.dir.clone(), message));
+                    problems.push((package.info.dir.clone(), message, add_wiring(entry)));
                 }
                 continue;
             }
-            match self.wiring(index) {
+            match self.wiring(index, &code.shown) {
                 Ok(text) => files.push((
                     package.info.dir.clone(),
                     entry.with_file_name(WIRING_FILE),
                     text,
                 )),
-                Err(message) => problems.push((package.info.dir.clone(), message)),
+                Err(message) => problems.push((package.info.dir.clone(), message, None)),
             }
         }
         // Two packages can share a module name only by differing in underscores.
@@ -1399,11 +1506,12 @@ impl Planner<'_> {
                         "its Rust module would have the same name as that of {}; rename one",
                         packages[other].name()
                     ),
+                    None,
                 ));
             }
         }
-        for (dir, message) in problems {
-            self.problem(&dir, message);
+        for (dir, message, fix) in problems {
+            self.plan.problems.push(Problem { dir, message, fix });
         }
         for (dir, path, text) in files {
             self.write(&dir, path, text);
@@ -1411,7 +1519,7 @@ impl Planner<'_> {
     }
 
     /// A `use` for each package that `index` lists, under the package's own crate name.
-    fn wiring(&self, index: usize) -> Result<String, String> {
+    fn wiring(&self, index: usize, shown: &HashSet<String>) -> Result<String, String> {
         let packages = &self.plan.packages;
         let package = &packages[index];
         let mut blocks = vec![format!("// {NOTICE} from package.json. Do not edit.")];
@@ -1448,9 +1556,13 @@ impl Planner<'_> {
             } else {
                 format!(" as {lib}")
             };
-            blocks.push(format!(
-                "{cfg}#[allow(unused_imports)]\nuse {from}{renamed};"
-            ));
+            // Rust does not re-export what a private `use` brings in.
+            // A private one can have the name of something that the entry file re-exports with `*`.
+            let start = match shown.contains(lib) {
+                true => "#[allow(unused_imports)]\npub use",
+                false => "#[allow(unused_imports, hidden_glob_reexports)]\nuse",
+            };
+            blocks.push(format!("{cfg}{start} {from}{renamed};"));
         }
         Ok(blocks.join("\n\n") + "\n")
     }
@@ -1504,11 +1616,6 @@ impl Planner<'_> {
                 many => format!("any({})", many.join(", ")),
             });
         }
-        for cfg in &self.plan.packages[target].cfg {
-            if crate_setting(cfg).is_none() && !all.contains(cfg) {
-                all.push(cfg.clone());
-            }
-        }
         Ok(match all.as_slice() {
             [] => String::new(),
             [only] => only.clone(),
@@ -1522,7 +1629,7 @@ impl Planner<'_> {
         let disk = self.root.disk;
         for entry in disk.list(&self.crates_dir).iter() {
             let dir = self.crates_dir.join(&*entry.name);
-            for file in ["Cargo.toml", "lib.rs"] {
+            for file in ["Cargo.toml", "lib.rs", "build.rs"] {
                 let path = dir.join(file);
                 if entry.kind != Kind::Dir
                     || !disk.is_file(&path)
@@ -1683,6 +1790,46 @@ fn entry_conditions(entry: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The first inner attribute of an entry file that Rust accepts only in the root file of a crate.
+fn crate_attribute(entry: &Path) -> Option<String> {
+    const NAMES: [&str; 12] = [
+        "crate_name",
+        "crate_type",
+        "feature",
+        "no_builtins",
+        "no_core",
+        "no_main",
+        "no_std",
+        "recursion_limit",
+        "register_tool",
+        "test_runner",
+        "type_length_limit",
+        "windows_subsystem",
+    ];
+    let text = std::fs::read_to_string(entry).ok()?;
+    if !text.contains("#![") {
+        return None;
+    }
+    let file = syn::parse_file(&text).ok()?;
+    file.attrs
+        .iter()
+        .find_map(|attr| {
+            let path = attr.path();
+            if !path.is_ident("cfg_attr") {
+                return NAMES.iter().find(|name| path.is_ident(name));
+            }
+            // What follows the condition.
+            let list = attr.meta.require_list().ok()?;
+            let given = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+            let metas = list.parse_args_with(given).ok()?;
+            metas
+                .iter()
+                .skip(1)
+                .find_map(|meta| NAMES.iter().find(|name| meta.path().is_ident(name)))
+        })
+        .map(|name| name.to_string())
+}
+
 /// `test` or `a feature`, if a condition asks for one.
 fn crate_setting(cfg: &str) -> Option<&'static str> {
     fn visit(tokens: proc_macro2::TokenStream) -> Option<&'static str> {
@@ -1696,22 +1843,201 @@ fn crate_setting(cfg: &str) -> Option<&'static str> {
     visit(cfg.parse().ok()?)
 }
 
-/// Whether an entry file has `include!("-packages.rs");`.
-fn declares_wiring(entry: &Path) -> bool {
+/// What an entry file says about the packages it lists.
+#[derive(Default)]
+pub struct EntryFile {
+    /// Whether it has `include!("-packages.rs");`.
+    pub wired: bool,
+    /// The packages it re-exports as a whole, as in `pub use org_example_clock as clock;`.
+    shown: HashSet<String>,
+}
+
+pub fn read_entry_file(entry: &Path) -> EntryFile {
     let Some(file) = std::fs::read_to_string(entry)
         .ok()
         .and_then(|text| syn::parse_file(&text).ok())
     else {
-        return false;
+        return EntryFile::default();
     };
-    file.items.iter().any(|item| match item {
+    let wired = file.items.iter().any(|item| match item {
         syn::Item::Macro(item) => {
             item.mac.path.is_ident("include")
                 && syn::parse2::<syn::LitStr>(item.mac.tokens.clone())
                     .is_ok_and(|path| path.value() == WIRING_FILE)
         }
         _ => false,
+    });
+    let mut shown = HashSet::new();
+    shown_names(&file.items, 0, &mut shown);
+    EntryFile { wired, shown }
+}
+
+/// The names of the package's own module that `use` items other than private ones import, `depth` modules below
+/// it.
+fn shown_names(items: &[syn::Item], depth: usize, out: &mut HashSet<String>) {
+    fn leaves(tree: &syn::UseTree, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        match tree {
+            syn::UseTree::Path(tree) => {
+                path.push(tree.ident.to_string());
+                leaves(&tree.tree, path, out);
+                path.pop();
+            }
+            syn::UseTree::Group(group) => {
+                for tree in &group.items {
+                    leaves(tree, path, out);
+                }
+            }
+            syn::UseTree::Name(syn::UseName { ident })
+            | syn::UseTree::Rename(syn::UseRename { ident, .. }) => {
+                let mut path = path.clone();
+                if ident != "self" {
+                    path.push(ident.to_string());
+                }
+                out.push(path);
+            }
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+    for item in items {
+        match item {
+            syn::Item::Use(item) if !matches!(item.vis, syn::Visibility::Inherited) => {
+                let mut found = Vec::new();
+                leaves(&item.tree, &mut Vec::new(), &mut found);
+                for path in found {
+                    let up = path.iter().take_while(|part| *part == "super").count();
+                    let start =
+                        up + usize::from(depth == 0 && path.first().is_some_and(|p| p == "self"));
+                    if let (true, [name]) = (up == depth, &path[start..]) {
+                        out.insert(name.clone());
+                    }
+                }
+            }
+            syn::Item::Mod(item) => {
+                if let Some((_, items)) = &item.content {
+                    shown_names(items, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The edit that has an entry file take in its wiring: a line above its first item, and above the comment
+/// that belongs to that item.
+fn add_wiring(entry: &Path) -> Option<Fix> {
+    use syn::spanned::Spanned;
+    let text = std::fs::read_to_string(entry).ok()?;
+    let start = code_start(&text);
+    let file = syn::parse_file(&text[start..]).ok()?;
+    let (at, new) = match file.items.first() {
+        Some(item) => {
+            let item = start + item.span().byte_range().start;
+            let mut at = text[..item].rfind('\n').map_or(0, |end| end + 1);
+            while let Some(above) = text[..at].strip_suffix('\n') {
+                let line = above.rfind('\n').map_or(0, |end| end + 1);
+                let comment = above[line..].trim_start();
+                if !comment.starts_with("//") || comment.starts_with("//!") {
+                    break;
+                }
+                at = line;
+            }
+            (at, format!("include!(\"{WIRING_FILE}\");\n\n"))
+        }
+        None => {
+            let line = if text.is_empty() || text.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            (text.len(), format!("{line}include!(\"{WIRING_FILE}\");\n"))
+        }
+    };
+    Some(Fix {
+        file: entry.to_path_buf(),
+        span: at..at,
+        old: String::new(),
+        new,
     })
+}
+
+const BUILD_SCRIPT: &str = r#"// {NOTICE} from package.json. Do not edit.
+
+use std::process::{Command, ExitCode, Stdio, Termination};
+
+#[allow(unreachable_pub)]
+#[path = "{SCRIPT}"]
+mod package;
+
+fn main() -> ExitCode {
+    if std::env::var_os("FLATCAP_BUILD_SCRIPT").is_some() {
+        return package::main().report();
+    }
+    // Run the package's own build script in the folder of the package.
+    let crate_folder = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
+    let root = std::path::Path::new(&crate_folder).ancestors().nth({UP});
+    let folder = root.unwrap().join("{FOLDER}");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .current_dir(&folder)
+        .env("CARGO_MANIFEST_DIR", &folder)
+        .env("FLATCAP_BUILD_SCRIPT", "1")
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    // The paths it prints are relative to that folder. Without any, Cargo watches the whole package.
+    let mut watches = false;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        watches |= line.starts_with("cargo:rerun-if-") || line.starts_with("cargo::rerun-if-");
+        match line.split_once("rerun-if-changed=") {
+            Some((start @ ("cargo:" | "cargo::"), path)) => {
+                println!("{start}rerun-if-changed={}", folder.join(path).display());
+            }
+            _ => println!("{line}"),
+        }
+    }
+    if !watches {
+        println!("cargo:rerun-if-changed={}", folder.display());
+    }
+    match output.status.success() {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
+    }
+}
+"#;
+
+/// The edit that makes the `main` of a build script public, if it is private.
+fn private_main(script: &Path) -> Option<Fix> {
+    use syn::spanned::Spanned;
+    let text = std::fs::read_to_string(script).ok()?;
+    let start = code_start(&text);
+    let file = syn::parse_file(&text[start..]).ok()?;
+    let main = file.items.iter().find_map(|item| match item {
+        syn::Item::Fn(item) if item.sig.ident == "main" => Some(item),
+        _ => None,
+    })?;
+    if matches!(main.vis, syn::Visibility::Public(_)) {
+        return None;
+    }
+    let vis = main.vis.span().byte_range();
+    let sig = start + main.sig.span().byte_range().start;
+    let at = match main.vis {
+        syn::Visibility::Inherited => sig,
+        _ => start + vis.start,
+    };
+    Some(Fix {
+        file: script.to_path_buf(),
+        span: at..sig,
+        old: text[at..sig].to_string(),
+        new: "pub ".to_string(),
+    })
+}
+
+/// Where the code of a file starts, after a byte order mark and a `#!/usr/bin/env` line.
+pub fn code_start(text: &str) -> usize {
+    let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    match text[start..].strip_prefix("#!") {
+        Some(rest) if !rest.trim_start().starts_with('[') => text.find('\n').unwrap_or(text.len()),
+        _ => start,
+    }
 }
 
 fn toml_string(value: &str) -> String {
