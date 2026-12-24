@@ -1,14 +1,12 @@
-//! The checks of a workspace whose Cargo manifests flatcap generates: `rust-packages`, about package.json
-//! and the generated files, and `movable-rust-packages`, about Rust code that would stop compiling when
-//! flatcap puts its package in another crate.
-//!
-//! Which packages share a crate can change with any dependency in the workspace, so the rule goes by what a
-//! package's own code says, and not by the crate it is in now.
+//! The checks of a workspace whose Rust packages are modules of one generated crate: `rust-packages`, about
+//! package.json and the generated files, and `movable-rust-packages`, about Rust code that depends on the crate or
+//! on where its package is, and so on more than the packages it lists.
 
 use crate::crates::{code_start, plan, read_entry_file, Plan, RustPackage, WIRING_FILE};
 use crate::disk::{Disk, Kind, PackageInfo};
 use crate::fix::Fix;
 use crate::generated::has_generated_notice;
+use crate::outside;
 use crate::paths::*;
 use crate::resolve::module_files;
 use crate::workspace::Root;
@@ -57,7 +55,7 @@ const PRELUDE_TRAITS: [&str; 25] = [
     "TryInto",
 ];
 
-/// The findings of both rules in the files that `wanted` accepts, or none without `cratesDir`.
+/// The findings of both rules in the files that `wanted` accepts, or none without `crate`.
 pub fn check(
     root: &Root,
     packages: &[Arc<PackageInfo>],
@@ -98,57 +96,37 @@ pub fn check(
     let sources: Vec<(usize, &PathBuf, &Place)> = places
         .iter()
         .filter_map(|(file, place)| Some((place.package?, file, place)))
-        // A crate of its own with only a library must still not count on the crates of others.
-        .filter(|(index, file, _)| {
-            let package = &plan.packages[*index];
-            (package.alone.is_none() || !package.has_other_targets()) && wanted(file)
-        })
+        .filter(|(_, file, _)| wanted(file))
         .collect();
     findings.par_extend(sources.par_iter().with_max_len(4).flat_map_iter(
         |(index, file, place)| check_source(&plan, *index, file, place.known, place.depth),
     ));
-    let checked: HashSet<&PathBuf> = sources.iter().map(|(_, file, _)| *file).collect();
-    // Every generated crate is as far from the root as this one.
-    let crates_dir = resolve(&root.dir, root.settings.crates_dir.as_deref().unwrap_or(""));
-    let any_crate = crates_dir.join("crate");
-    let from_crate = |path: &Path| format!("/{}", relative(&any_crate, path));
-    let packages = from_crate(&root.packages);
+    let from_crate = |path: &Path| format!("/{}", relative(&plan.folder, path));
     let every: Vec<(&PathBuf, &Place)> = places.iter().filter(|(file, _)| wanted(file)).collect();
     findings.par_extend(
         every
             .into_par_iter()
             .with_max_len(16)
             .flat_map_iter(|(file, place)| {
-                let movable = |index: usize| plan.packages[index].alone.is_none();
                 let folder = place
                     .compiled_by
                     .map(|index| from_crate(&plan.packages[index].info.dir));
                 crate_variables(
                     file,
                     Variables {
-                        any_crate: &any_crate,
-                        movable: place.package.is_some_and(movable),
-                        packages: &packages,
+                        crate_folder: &plan.folder,
                         folder: folder.as_deref(),
                         found: Vec::new(),
                     },
                 )
             }),
     );
-    let scripts: HashSet<PathBuf> = plan
-        .packages
-        .par_iter()
-        .filter_map(|package| package.build_script.as_ref())
-        .flat_map_iter(|script| module_files(root.disk, script).0)
-        .map(|(file, _)| file)
-        // One that the library compiles too is reported as part of that.
-        .filter(|file| !checked.contains(file) && wanted(file))
+    let library: HashSet<PathBuf> = places
+        .iter()
+        .filter(|(_, place)| place.package.is_some())
+        .map(|(file, _)| file.clone())
         .collect();
-    findings.par_extend(
-        scripts
-            .par_iter()
-            .flat_map_iter(|file| build_script_paths(file)),
-    );
+    findings.extend(outside::check(root, &plan, &library, &wanted));
     findings
 }
 
@@ -223,70 +201,23 @@ fn module_files_of(root: &Root, plan: &Plan) -> HashMap<PathBuf, Place> {
         })
         .collect();
     for (index, file, depth) in folders {
-        let place = places.entry(file).or_insert(Place {
-            package: None,
+        // One that nothing includes counts as part of the library. The tests and binaries have their own check.
+        places.entry(file).or_insert(Place {
+            package: Some(index),
             compiled_by: None,
             depth,
             known: None,
         });
-        // Nothing but the test or binary of some package includes it, if anything does.
-        if place.package.is_none() {
-            place.package = Some(index);
-            place.depth = depth;
-        }
     }
     places.retain(|file, _| inside(&root.packages, file));
     places
 }
 
-/// `crate::` in the files of a build script, which is a module of the one flatcap generates.
-fn build_script_paths(file: &Path) -> Vec<Finding> {
-    fn scan(tokens: TokenStream, found: &mut Vec<Found>) {
-        let trees: Vec<TokenTree> = tokens.into_iter().collect();
-        for (at, tree) in trees.iter().enumerate() {
-            match tree {
-                TokenTree::Group(group) => scan(group.stream(), found),
-                TokenTree::Ident(name)
-                    if name == "crate"
-                        && punct(trees.get(at + 1), ':')
-                        && !at
-                            .checked_sub(1)
-                            .is_some_and(|at| punct(trees.get(at), '$')) =>
-                {
-                    found.push(Found {
-                        message_id: "cratePath",
-                        message: "crate is the build script that flatcap generates, which has this one as a module: use self or super.".to_string(),
-                        span: name.span().byte_range(),
-                        fix: None,
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return Vec::new();
-    };
-    if !text.contains("crate") {
-        return Vec::new();
-    }
-    let start = code_start(&text);
-    let mut found = Vec::new();
-    if let Ok(tokens) = text[start..].parse() {
-        scan(tokens, &mut found);
-    }
-    findings_in(file, &text, start, found)
-}
-
 /// What a file is compiled with that depends on its crate.
 struct Variables<'a> {
-    /// A folder where a generated crate could be.
-    any_crate: &'a Path,
-    /// Whether the package can share a crate, so that the crate's name is not the package's.
-    movable: bool,
-    /// The paths of packagesDir and of the package that compiles this file, from any generated crate. There is
-    /// none of the latter if several packages do.
-    packages: &'a str,
+    /// The folder of the generated Cargo.toml.
+    crate_folder: &'a Path,
+    /// The path from there of the package that compiles this file, unless several do.
     folder: Option<&'a str>,
     found: Vec<Found>,
 }
@@ -347,14 +278,14 @@ impl Variables<'_> {
         certain: bool,
     ) {
         if !variable.starts_with("CARGO_MANIFEST_") {
-            if self.movable {
-                self.found.push(Found {
-                    message_id: "crateVariable",
-                    message: format!("{variable} describes the crate this package happens to be in, not the package."),
-                    span,
-                    fix: None,
-                });
-            }
+            self.found.push(Found {
+                message_id: "crateVariable",
+                message: format!(
+                    "{variable} describes the crate that all packages share, not this package."
+                ),
+                span,
+                fix: None,
+            });
             return;
         }
         let text = next.map(|next| next.to_string()).unwrap_or_default();
@@ -363,9 +294,12 @@ impl Variables<'_> {
             let rest = after_quote.strip_prefix(folder);
             rest.is_some_and(|rest| rest.starts_with(['/', '"']))
         };
-        if variable == "CARGO_MANIFEST_DIR" && is_in(self.packages) {
-            let path = after_quote.trim_end_matches('"').trim_start_matches('/');
-            let path = resolve(self.any_crate, path);
+        // A path from the folder of Cargo.toml starts with something that is there. Any other is about the package.
+        let path = after_quote.trim_end_matches('"').trim_start_matches('/');
+        let first = path.split('/').next().unwrap_or_default();
+        let from_crate = !first.is_empty() && self.crate_folder.join(first).exists();
+        if variable == "CARGO_MANIFEST_DIR" && after_quote.starts_with('/') && from_crate {
+            let path = resolve(self.crate_folder, path);
             // A test can write the file it names. A package that moved has left no folder behind.
             let written = path.extension().is_some() && path.parent().is_some_and(Path::exists);
             let there = written || path.exists();
@@ -379,7 +313,7 @@ impl Variables<'_> {
             }
             return;
         }
-        let folder = self.folder.unwrap_or(self.packages);
+        let folder = self.folder.unwrap_or_default();
         let fix = self.folder.map(|folder| match next {
             Some(next) if after_quote.starts_with('/') => {
                 let quote = next.span().byte_range().start + 1;
@@ -458,12 +392,12 @@ pub fn rust_files(disk: &Disk, package: &RustPackage) -> Vec<(PathBuf, usize)> {
     out
 }
 
-struct Found {
-    message_id: &'static str,
-    message: String,
-    span: Range<usize>,
+pub struct Found {
+    pub message_id: &'static str,
+    pub message: String,
+    pub span: Range<usize>,
     /// The span to replace, and by what.
-    fix: Option<(Range<usize>, String)>,
+    pub fix: Option<(Range<usize>, String)>,
 }
 
 /// What kind of tokens these are.
@@ -505,14 +439,10 @@ struct Source<'a> {
     wired: bool,
     /// Whether it is certain which modules this file is in.
     placed: bool,
-    /// Whether the package can share a crate. One that cannot is held only to how it names those that can.
-    movable: bool,
-    /// The library names of every package of the workspace, those that can share a crate, and those this
-    /// one lists.
+    /// The library names of every package of the workspace, and those this one lists.
     workspace: HashSet<&'a str>,
-    flexible: HashSet<&'a str>,
     declared: HashSet<&'a str>,
-    /// Outside crates that only other packages of the same crate list.
+    /// Outside crates that only other packages list.
     borrowed: HashSet<String>,
     /// The names the file's `use` items bring in, with the paths they stand for.
     imports: HashMap<String, Vec<String>>,
@@ -521,8 +451,9 @@ struct Source<'a> {
     found: Vec<Found>,
 }
 
-const CRATE_PATH: &str = "crate:: names the crate this package happens to be in: use super:: for the package's own files and for the packages it lists.";
-const CRATE_VISIBILITY: &str = "pub(crate) shows this to whichever crate the package is in: write pub(super) for the package, or pub.";
+const CRATE_PATH: &str = "crate:: is the crate that all packages share: use super:: for the package's own files and for the packages it lists.";
+const CRATE_VISIBILITY: &str =
+    "pub(crate) shows this to every package: write pub(super) for this one, or pub.";
 
 /// The variable about the crate that `env!("…")` or `option_env!("…")` reads, given its arguments. Reading one
 /// when the program runs is left alone: a build script gets the folder of its package.
@@ -550,7 +481,7 @@ fn env_variable(
 }
 
 /// The path from a module to its package, `depth` modules up.
-fn package_path(depth: usize) -> String {
+pub fn package_path(depth: usize) -> String {
     match depth {
         0 => "self".to_string(),
         _ => vec!["super"; depth].join("::"),
@@ -587,17 +518,9 @@ fn check_source(
         wired: entry == file && (plan.needs_wiring(index) || read_entry_file(entry).wired),
         // Whoever generates a file has to change it.
         placed: known.is_some() && !has_generated_notice(&text),
-        movable: package.alone.is_none(),
         workspace: plan.packages.iter().map(|p| p.lib_name.as_str()).collect(),
-        flexible: plan
-            .packages
-            .iter()
-            .filter(|p| p.alone.is_none())
-            .map(|p| p.lib_name.as_str())
-            .collect(),
         declared: plan.declared(index),
         borrowed: (0..plan.packages.len())
-            .filter(|other| plan.packages[*other].crate_index == package.crate_index)
             .flat_map(|other| plan.declared_external(other))
             .filter(|name| !declared_external.contains(name))
             .collect(),
@@ -613,9 +536,7 @@ fn check_source(
     .visit_file(&syntax);
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
     source.scan(&trees, depth, Within::Code);
-    if source.movable {
-        source.impls(&syntax.items);
-    }
+    source.impls(&syntax.items);
     // What an attribute names is both in the syntax tree and among the tokens.
     let mut found = source.found;
     found.sort_by_key(|found| (found.span.start, found.message_id));
@@ -624,7 +545,7 @@ fn check_source(
 }
 
 /// Findings in a file, whose code starts at `start`.
-fn findings_in(file: &Path, text: &str, start: usize, found: Vec<Found>) -> Vec<Finding> {
+pub fn findings_in(file: &Path, text: &str, start: usize, found: Vec<Found>) -> Vec<Finding> {
     let line_index = LineIndex::new(text);
     found
         .into_iter()
@@ -657,7 +578,7 @@ fn findings_in(file: &Path, text: &str, start: usize, found: Vec<Found>) -> Vec<
         .collect()
 }
 
-fn ident(tree: Option<&TokenTree>) -> Option<String> {
+pub fn ident(tree: Option<&TokenTree>) -> Option<String> {
     match tree {
         Some(TokenTree::Ident(ident)) => {
             let name = ident.to_string();
@@ -667,11 +588,11 @@ fn ident(tree: Option<&TokenTree>) -> Option<String> {
     }
 }
 
-fn punct(tree: Option<&TokenTree>, c: char) -> bool {
+pub fn punct(tree: Option<&TokenTree>, c: char) -> bool {
     matches!(tree, Some(TokenTree::Punct(p)) if p.as_char() == c)
 }
 
-fn colons(trees: &[TokenTree], at: usize) -> bool {
+pub fn colons(trees: &[TokenTree], at: usize) -> bool {
     punct(trees.get(at), ':') && punct(trees.get(at + 1), ':')
 }
 
@@ -854,11 +775,11 @@ impl<'a> Source<'a> {
                     let path_before = at >= 2 && colons(trees, at - 2);
                     let dollar = at > 0 && punct(trees.get(at - 1), '$');
                     match name.as_str() {
-                        "crate" if self.movable && !dollar => {
+                        "crate" if !dollar => {
                             self.scan_crate(trees, at, span, depth, within);
                         }
-                        "pub" if self.movable => self.scan_pub(trees, at, span, depth, within),
-                        "super" if self.movable && !path_before && colons(trees, at + 1) => {
+                        "pub" => self.scan_pub(trees, at, span, depth, within),
+                        "super" if !path_before && colons(trees, at + 1) => {
                             self.supers(trees, at, 0, depth, span);
                         }
                         "crate" | "self" | "Self" | "super" => {}
@@ -962,7 +883,7 @@ impl<'a> Source<'a> {
             self.report(
                 "outsideVisibility",
                 span,
-                "pub(super) in the entry file shows this to the rest of the crate: write pub, or leave it private.".to_string(),
+                "pub(super) in the entry file shows this to every package: write pub, or leave it private.".to_string(),
             );
         }
     }
@@ -1063,7 +984,7 @@ impl<'a> Source<'a> {
                     leaf: None,
                 };
                 self.crate_name(named, depth, within);
-            } else if self.movable {
+            } else {
                 let fix = self.certain(within).then(|| (first, package_path(depth)));
                 self.report_with("cratePath", span, CRATE_PATH.to_string(), fix);
             }
@@ -1137,24 +1058,21 @@ impl<'a> Source<'a> {
             return;
         }
         if !self.workspace.contains(name) {
-            if self.movable && self.borrowed.contains(name) {
+            if self.borrowed.contains(name) {
                 self.report(
                     "undeclaredCrate",
                     named.span,
-                    format!("{name} is not in the cargo.dependencies of this package: another package of the same crate lists it."),
+                    format!("{name} is not in the cargo.dependencies of this package: only another package lists it."),
                 );
             }
             return;
         }
         if !self.declared.contains(name) {
-            if self.movable {
-                self.undeclared(name, named.span);
-            }
+            self.undeclared(name, named.span);
             return;
         }
         let start = named.root.unwrap_or(named.span.start);
         let certain = self.certain(within);
-        let concerned = self.movable || self.flexible.contains(name);
         if self.entry && depth == 0 {
             match named.leaf {
                 Some(Leaf {
@@ -1176,21 +1094,17 @@ impl<'a> Source<'a> {
                         without.map(|range| (range, String::new())),
                     );
                 }
-                // The package may be a module of this crate.
-                _ if named.root.is_some() && concerned => {
+                _ if named.root.is_some() => {
                     let fix = certain.then(|| (start..named.span.start, String::new()));
                     self.report_with(
                         "cratePackage",
                         named.span,
-                        format!("write {name} without the leading ::, which works whether or not that package is a crate."),
+                        format!("write {name} without the leading ::, because it is a module and not a crate."),
                         fix,
                     );
                 }
                 _ => {}
             }
-            return;
-        }
-        if !concerned {
             return;
         }
         if !self.entry && named.leaf.is_some_and(|leaf| leaf.shown) {
@@ -1199,7 +1113,7 @@ impl<'a> Source<'a> {
             return;
         }
         let fix = (start..named.span.start, "super::".repeat(depth));
-        let message = format!("write super::{name}, which works whether or not that package is a crate. Only {} names it without super.", self.entry_name);
+        let message = format!("write super::{name}, because it is a module and not a crate. Only {} names it without super.", self.entry_name);
         self.report_with("cratePackage", named.span, message, certain.then_some(fix));
     }
 
@@ -1217,7 +1131,8 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Reports an `impl` that Rust allows only in the crate of the type or trait it is for.
+    /// Reports an `impl` for what belongs to other packages. Code that counts on it would compile only when this
+    /// package happens to be compiled too.
     fn implementation(&mut self, item: &syn::ItemImpl) {
         let generics: HashSet<String> = item
             .generics
@@ -1231,7 +1146,7 @@ impl<'a> Source<'a> {
                 self.report(
                     "foreignImpl",
                     span,
-                    format!("this type belongs to {name}, and only its own crate can add methods to it: move the impl there, or write a function or a trait here."),
+                    format!("this type belongs to {name}, and code that uses it cannot tell that this package adds methods: move the impl there, or write a function or a trait here."),
                 );
             }
             return;
@@ -1257,7 +1172,7 @@ impl<'a> Source<'a> {
             self.report(
                 "foreignImpl",
                 span,
-                format!("neither the trait nor the type is this package's, and Rust allows that only in the crate that has one of them: move the impl to {owner}, or wrap the type."),
+                format!("neither the trait nor the type is this package's, and code that uses both cannot tell that it needs this one: move the impl to {owner}, or wrap the type."),
             );
         }
     }
@@ -1350,7 +1265,7 @@ enum Origin {
 }
 
 /// Where each entry of a `{…}` in a path starts.
-fn leaves(trees: &[TokenTree]) -> Vec<usize> {
+pub fn leaves(trees: &[TokenTree]) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut fresh = true;
     for (at, tree) in trees.iter().enumerate() {

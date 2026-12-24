@@ -39,11 +39,11 @@ pub fn rust_entry(root: &Root, dir: &Path) -> Option<PathBuf> {
     Some(dir.join(normalize_manifest_path(entry))).filter(|file| root.disk.is_file(file))
 }
 
-/// Whether a package holds Rust code. With `cratesDir` set it says so in package.json, or by its entry
+/// Whether a package holds Rust code. With `crate` set it says so in package.json, or by its entry
 /// file, and otherwise by its Cargo.toml.
 pub fn is_rust_package(root: &Root, info: &PackageInfo) -> bool {
     has_package_cargo(root.disk, &info.dir)
-        || (root.settings.crates_dir.is_some()
+        || (root.settings.shared_crate.is_some()
             && (info.field("cargo").is_some() || rust_entry(root, &info.dir).is_some()))
 }
 

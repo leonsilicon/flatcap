@@ -1,11 +1,15 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use flatcap::{
-    check, crates, fix, list_files, paths, resolve, settings::Config, Report, Request, Rules,
+    check, crates, fix, list_files, paths, resolve,
+    settings::{Config, Settings},
+    Report, Request, Rules,
 };
 use ignore::overrides::OverrideBuilder;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+mod cargo_command;
 
 /// Every thread allocates small strings and trees at once, which the system allocators serialize.
 #[global_allocator]
@@ -29,9 +33,11 @@ struct Cli {
 enum Command {
     /// Check the workspace: package layout, names, manifests, imports, entrypoints and Rust packages.
     Check(Args),
-    /// Write the Cargo.toml of each crate, and the module wiring of each Rust package, from the `cargo` field
-    /// of the packages' package.json. Needs `cratesDir` in the configuration.
+    /// Write the Cargo.toml of the one crate that holds every Rust package, and the module wiring of each, from the
+    /// `cargo` field of the packages' package.json. Needs `crate` in the configuration.
     Generate(GenerateArgs),
+    /// Generate, then run a Cargo command for some packages: only they and what they need is compiled.
+    Cargo(cargo_command::Args),
 }
 
 #[derive(clap::Args)]
@@ -117,6 +123,7 @@ fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Check(args) => run(&args),
         Command::Generate(args) => generate(&args),
+        Command::Cargo(args) => cargo_command::run(&args),
     };
     match result {
         Ok(code) => code,
@@ -143,24 +150,32 @@ fn thread_pool() -> Result<rayon::ThreadPool, String> {
         .map_err(|error| error.to_string())
 }
 
+/// What the packages ask for, or nothing after saying why it cannot be generated.
+fn generated_plan(settings: &Settings, cwd: &Path) -> Result<Option<crates::Plan>, String> {
+    let plan = thread_pool()?
+        .install(|| crates::plan_workspace(settings, cwd))
+        .ok_or("set crate in the flatcap field of package.json, such as { \"name\": \"app\" }")?;
+    if plan.problems.is_empty() {
+        return Ok(Some(plan));
+    }
+    for problem in &plan.problems {
+        let manifest = paths::relative(cwd, &problem.dir.join("package.json"));
+        eprintln!("{manifest}: {}", problem.message);
+    }
+    eprintln!(
+        "flatcap: {} problems; nothing was written",
+        plan.problems.len()
+    );
+    Ok(None)
+}
+
 fn generate(args: &GenerateArgs) -> Result<ExitCode, String> {
     let cwd = working_directory(args.cwd.as_deref())?;
     let settings = load_config(args.settings.as_deref(), &cwd)?.settings;
-    let plan = thread_pool()?
-        .install(|| crates::plan_workspace(&settings, &cwd))
-        .ok_or("set cratesDir in the flatcap field of package.json, such as \"crates\"")?;
-    let shown = |path: &Path| paths::relative(&cwd, path);
-    if !plan.problems.is_empty() {
-        for problem in &plan.problems {
-            let manifest = shown(&problem.dir.join("package.json"));
-            eprintln!("{manifest}: {}", problem.message);
-        }
-        eprintln!(
-            "flatcap: {} problems; nothing was written",
-            plan.problems.len()
-        );
+    let Some(plan) = generated_plan(&settings, &cwd)? else {
         return Ok(ExitCode::from(1));
-    }
+    };
+    let shown = |path: &Path| paths::relative(&cwd, path);
     if args.check {
         let stale = plan.stale();
         print(|out| {
@@ -179,9 +194,9 @@ fn generate(args: &GenerateArgs) -> Result<ExitCode, String> {
         .write()
         .map_err(|error| format!("cannot write the generated files: {error}"))?;
     eprintln!(
-        "flatcap: {} packages in {} crates; {changed} files changed",
+        "flatcap: {} packages in the crate {}; {changed} files changed",
         plan.packages.len(),
-        plan.crates.len()
+        plan.crate_name
     );
     Ok(ExitCode::SUCCESS)
 }

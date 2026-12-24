@@ -28,7 +28,7 @@ pub fn dependency_cycles(root: &Root, packages: &[Arc<PackageInfo>]) -> Vec<Find
     let mut findings = cycles_through(root, packages, |manifest| {
         dependency_names(manifest, &RUNTIME_FIELDS).collect()
     });
-    if root.settings.crates_dir.is_some() {
+    if root.settings.shared_crate.is_some() {
         // Rust and TypeScript are loaded apart, so a cycle needs both of its directions in one of them.
         findings.extend(cycles_through(root, packages, |manifest| {
             cargo_dependency_names(manifest, false)

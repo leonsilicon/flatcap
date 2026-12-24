@@ -1,4 +1,4 @@
-//! End to end: Cargo manifests and module wiring generated from package.json, built with Cargo.
+//! End to end: the one crate and its module wiring generated from package.json, built with Cargo.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -48,11 +48,11 @@ fn generate(root: &Path) {
 fn problems(root: &Path) -> String {
     let (status, _, stderr) = flatcap(root, &["generate"]);
     assert_eq!(status, 1, "{stderr}");
-    assert!(!root.join("crates").exists());
+    assert!(!root.join("packages/Cargo.toml").exists());
     stderr
 }
 
-/// The rule, message id and `file:line` of each finding of the two rules about generated crates.
+/// The rule, message id and `file:line` of each finding of the two rules about Rust packages.
 fn findings(root: &Path) -> Vec<(String, String)> {
     let args = ["check", "--format", "json", "--rule", "rust-packages"];
     let (_, stdout, stderr) = flatcap(
@@ -76,11 +76,12 @@ fn findings(root: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-fn cargo(root: &Path, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO"))
-        .args(args)
-        .arg("--offline")
+/// Runs Cargo, or something that does, and fails on a warning.
+fn run(root: &Path, command: &mut Command) -> String {
+    let output = command
         .current_dir(root)
+        .env("CARGO", env!("CARGO"))
+        .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_TARGET_DIR", root.join("target"))
         // A build cache around the outer Cargo can point these at files of its own session.
         .env_remove("RUSTC_WRAPPER")
@@ -93,7 +94,37 @@ fn cargo(root: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// Every file under packages/ that a person writes, except package.json.
+fn cargo(root: &Path, args: &[&str]) -> String {
+    run(root, Command::new(env!("CARGO")).args(args))
+}
+
+/// `flatcap cargo` in a folder of the workspace.
+fn view(folder: &Path, args: &[&str]) -> String {
+    let root = folder
+        .ancestors()
+        .find(|dir| dir.join("Cargo.lock").exists() || dir.join("packages").exists())
+        .unwrap()
+        .to_path_buf();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_flatcap"));
+    let output = command
+        .arg("cargo")
+        .args(args)
+        .current_dir(folder)
+        .env("CARGO", env!("CARGO"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTDOC")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{stderr}\n{stdout}");
+    assert!(!stderr.contains("warning"), "{stderr}");
+    format!("{stderr}{stdout}")
+}
+
+/// Every file of a package that a person writes, except package.json.
 fn sources(root: &Path) -> BTreeMap<PathBuf, String> {
     fn visit(dir: &Path, out: &mut BTreeMap<PathBuf, String>) {
         for entry in fs::read_dir(dir).unwrap() {
@@ -107,23 +138,45 @@ fn sources(root: &Path) -> BTreeMap<PathBuf, String> {
         }
     }
     let mut out = BTreeMap::new();
-    visit(&root.join("packages"), &mut out);
+    visit(&root.join("packages/org"), &mut out);
     out
+}
+
+/// The root package.json, with more keys in its `crate` setting.
+fn settings(root: &Path, more: &str) {
+    let text = format!(
+        r#"{{"private":true,"type":"module","workspaces":["packages/**"],"flatcap":{{"crate":{{"name":"demo"{more}}}}}}}"#
+    );
+    write(root, "package.json", &text);
 }
 
 fn root() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    write(
-        dir.path(),
-        "package.json",
-        r#"{"private":true,"type":"module","workspaces":["packages/**"],"flatcap":{"cratesDir":"crates"}}"#,
-    );
+    settings(dir.path(), "");
     write(
         dir.path(),
         "Cargo.toml",
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]\nedition = \"2024\"\n\n[workspace.lints.rust]\nnon_snake_case = \"allow\"\nunused = \"warn\"\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"packages\"]\n\n[workspace.package]\nedition = \"2024\"\n\n[workspace.lints.rust]\nunused = \"warn\"\n",
     );
     dir
+}
+
+fn read(root: &Path, file: &str) -> String {
+    fs::read_to_string(root.join(file)).unwrap_or_else(|error| panic!("{file}: {error}"))
+}
+
+/// The generated Cargo.toml, which has to be one that Cargo can read.
+fn manifest(root: &Path) -> toml::Table {
+    read(root, "packages/Cargo.toml").parse().unwrap()
+}
+
+/// A feature of the generated Cargo.toml.
+fn feature(root: &Path, name: &str) -> Vec<String> {
+    let manifest = manifest(root);
+    let list = manifest["features"][name].as_array().unwrap();
+    list.iter()
+        .map(|item| item.as_str().unwrap().to_string())
+        .collect()
 }
 
 /// An app that uses `frame/tick`, a module of `frame` beside the internal `frame/_menu`.
@@ -139,7 +192,7 @@ fn workspace() -> tempfile::TempDir {
     package(
         root,
         "frame",
-        json!({ "dependencies": { "@-/org.example.frame._menu": "workspace:*" } }),
+        uses(&["frame._menu"]),
         &[
             ("+.rs", &format!("{WIRING}mod session;\npub use session::Session;\n")),
             (
@@ -157,7 +210,7 @@ fn workspace() -> tempfile::TempDir {
             ("route.rs", "pub enum Route {\n    Home = 20,\n}\n"),
         ],
     );
-    package(root, "frame/tick", tick(false), &[
+    package(root, "frame/tick", tick(), &[
         ("+.rs", &format!("{WIRING}mod step;\npub use step::step;\n")),
         (
             "step.rs",
@@ -180,87 +233,59 @@ fn workspace() -> tempfile::TempDir {
         &[
             ("+.rs", &format!("{WIRING}mod run;\npub use run::run;\n")),
             ("run.rs", "use super::org_example_frame_tick::step;\n\npub fn run() -> u32 {\n    step()\n}\n"),
-            ("__tests__/run.rs", "#[test]\nfn runs() {\n    assert_eq!(org_example_app::run(), 42);\n}\n"),
+            ("__tests__/run.rs", "#[test]\nfn runs() {\n    assert_eq!(demo::org_example_app::run(), 42);\n}\n"),
         ],
     );
     dir
 }
 
-/// tick's `cargo` field; Cargo needs a package with features to be a crate.
-fn tick(features: bool) -> Value {
-    let mut cargo = json!({
-        "dependencies": {
-            "@-/org.example.frame": "workspace:*",
-            "@-/org.example.frame._menu": "workspace:*",
-            "@-/org.example.util": "workspace:*",
-        },
-        "dev-dependencies": { "@-/org.example.testing": "workspace:*" },
-    });
-    if features {
-        cargo["features"] = json!({ "slow": [] });
-    }
+/// The `cargo` field of a package that uses these.
+fn uses(names: &[&str]) -> Value {
+    let list = names
+        .iter()
+        .map(|n| (format!("@-/org.example.{n}"), json!("workspace:*")));
+    json!({ "dependencies": Value::Object(list.collect()) })
+}
+
+fn tick() -> Value {
+    let mut cargo = uses(&["frame", "frame._menu", "util"]);
+    cargo["dev-dependencies"] = json!({ "@-/org.example.testing": "workspace:*" });
     cargo
 }
 
-fn crates(root: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(root.join("crates"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    names.sort();
-    names
-}
-
 #[test]
-fn a_package_that_has_to_be_a_crate_keeps_its_code() {
+fn every_package_is_a_module_of_one_crate() {
     let dir = workspace();
     let root = dir.path();
+    let before = sources(root);
     let (status, stale, _) = flatcap(root, &["generate", "--check"]);
     assert_eq!(status, 1);
-    assert!(
-        stale.contains("crates/org-example-util/Cargo.toml"),
-        "{stale}"
-    );
+    assert!(stale.contains("packages/Cargo.toml"), "{stale}");
     generate(root);
     assert_eq!(flatcap(root, &["generate", "--check"]).0, 0);
     assert_eq!(findings(root), []);
-    // frame and frame/_menu are one layer; frame/tick is above them, because it also uses util. app's test
-    // names no other package, but it could, so frame/tick keeps a crate of its own name.
-    let names = |list: &[&str]| -> Vec<String> {
-        list.iter().map(|n| format!("org-example-{n}")).collect()
-    };
-    let expected = names(&["app", "frame-layer1", "frame-tick", "testing", "util"]);
-    assert_eq!(crates(root), expected);
-    let before = sources(root);
-    let tests = cargo(root, &["test", "--workspace"]);
-    assert!(tests.contains("step::tests::steps ... ok"), "{tests}");
-    assert!(tests.contains("runs ... ok"), "{tests}");
-
-    // With features, Cargo needs tick to be a crate, and _menu alone is left in the layer below.
-    package(root, "frame/tick", tick(true), &[]);
-    package(
-        root,
-        "frame",
-        json!({ "features": { "x": [] }, "dependencies": { "@-/org.example.frame._menu": "workspace:*" } }),
-        &[],
-    );
-    generate(root);
-    assert_eq!(findings(root), []);
-    assert_eq!(
-        crates(root),
-        names(&[
-            "app",
-            "frame",
-            "frame-_menu",
-            "frame-tick",
-            "testing",
-            "util"
-        ])
-    );
     assert_eq!(sources(root), before);
+    assert_eq!(
+        read(root, "packages/-lib.rs").split("\n\n").nth(1).unwrap(),
+        "#[cfg(feature = \"org_example_app\")]\n#[path = \"org/example/app/+.rs\"]\npub mod org_example_app;"
+    );
+    assert_eq!(
+        feature(root, "org_example_frame_tick"),
+        [
+            "org_example_frame",
+            "org_example_frame_menu",
+            "org_example_util"
+        ]
+    );
     let tests = cargo(root, &["test", "--workspace"]);
-    assert!(tests.contains("step::tests::steps ... ok"), "{tests}");
-    assert!(tests.contains("runs ... ok"), "{tests}");
+    assert!(
+        tests.contains("org_example_frame_tick::step::tests::steps ... ok"),
+        "{tests}"
+    );
+    assert!(
+        tests.contains("org_example_app::run::runs ... ok"),
+        "{tests}"
+    );
 }
 
 #[test]
@@ -270,12 +295,12 @@ fn generated_files_that_git_ignores_are_kept_up_to_date() {
     write(
         root,
         ".gitignore",
-        "/crates/\n-packages.rs\n/packages/org/example/ignored/\n",
+        "/packages/Cargo.toml\n/packages/-*.rs\n-packages.rs\n/packages/org/example/ignored/\n",
     );
     // Git leaves this package out, so it is no part of the workspace.
     package(root, "ignored", json!({}), &[("+.rs", "")]);
     generate(root);
-    assert!(!crates(root).contains(&"org-example-ignored".to_string()));
+    assert!(!read(root, "packages/-lib.rs").contains("ignored"));
     assert_eq!(flatcap(root, &["generate", "--check"]).0, 0);
     let wiring = root.join("packages/org/example/frame/-packages.rs");
     let expected = fs::read_to_string(&wiring).unwrap();
@@ -285,40 +310,42 @@ fn generated_files_that_git_ignores_are_kept_up_to_date() {
         (status, stale.trim()),
         (1, "packages/org/example/frame/-packages.rs")
     );
-    let found = flatcap(
-        root,
-        &["check", "--rule", "rust-packages", "--format", "json"],
-    )
-    .1;
+    let args = ["check", "--rule", "rust-packages", "--format", "json"];
+    let found = flatcap(root, &args).1;
     assert!(found.contains("staleRustPackages"), "{found}");
 
-    // A package that is gone takes its crate and its wiring with it.
+    // app has the only test, so the target for tests goes with it.
+    assert!(root.join("packages/-tests.rs").exists());
     fs::remove_dir_all(root.join("packages/org/example/app")).unwrap();
     generate(root);
     assert_eq!(fs::read_to_string(&wiring).unwrap(), expected);
-    assert!(!root.join("crates/org-example-app").exists());
+    assert!(!root.join("packages/-tests.rs").exists());
+    assert!(!read(root, "packages/Cargo.toml").contains("org_example_app"));
     assert_eq!(flatcap(root, &["generate", "--check"]).0, 0);
+
+    // A package that lists nothing any more needs no wiring.
+    package(root, "frame", json!({}), &[("+.rs", "")]);
+    generate(root);
+    assert!(!wiring.exists());
 }
 
 #[test]
-fn rustfmt_reaches_shared_packages_and_leaves_generated_files_alone() {
+fn rustfmt_reaches_the_packages_and_leaves_generated_files_alone() {
     let dir = workspace();
     let root = dir.path();
     generate(root);
     let format = || {
         let output = Command::new("rustfmt")
             .args(["--edition", "2024", "--check", "-l"])
-            .arg(root.join("crates/org-example-frame-layer1/lib.rs"))
+            .args(["packages/-lib.rs", "packages/-tests.rs"])
+            .current_dir(root)
             .output()
             .unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
     assert_eq!(format(), "");
-    write(
-        root,
-        "packages/org/example/frame/session.rs",
-        "pub   struct Session(pub u32);\n",
-    );
+    let session = "packages/org/example/frame/session.rs";
+    write(root, session, "pub   struct Session(pub u32);\n");
     assert!(format().contains("frame/session.rs"));
 }
 
@@ -329,86 +356,113 @@ fn the_manifest_carries_every_cargo_key() {
     write(
         root,
         "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\nedition = \"2024\"\nversion = \"1.2.3\"\nlicense = \"MIT\"\n[workspace.dependencies]\nserde = \"1\"\n",
+        "[workspace]\nmembers = [\"packages\"]\n[workspace.package]\nedition = \"2024\"\nversion = \"1.2.3\"\nlicense = \"MIT\"\n[workspace.dependencies]\nserde = \"1\"\n",
     );
     package(
         root,
         "util",
-        json!({ "features": { "fast": [] } }),
+        json!({
+            "features": { "default": ["quick"], "fast": ["bytes/std"], "quick": [] },
+            "dependencies": { "bytes": "1" },
+        }),
         &[("+.rs", "")],
     );
     package(
         root,
         "native",
         json!({
-            "package": { "license": null, "links": "z", "metadata": { "docs.rs": { "all-features": true } } },
-            "lib": { "crate-type": ["cdylib", "rlib"] },
+            "package": { "metadata": { "docs.rs": { "all-features": true } } },
             "bin": [{ "name": "native", "path": "_native.rs", "required-features": ["cli"] }],
-            "test": [{ "name": "it", "path": "__tests__/it.rs" }],
-            "features": { "cli": ["dep:clap"], "fast": ["@-/org.example.util/fast"] },
+            "test": [
+                { "name": "it", "path": "__tests__/it.rs" },
+                { "name": "by-hand", "path": "__tests__/by-hand.rs", "harness": false },
+            ],
+            "features": {
+                "cli": ["dep:clap", "@-/org.example.util/fast"],
+                "fast": ["org-example-util/fast", "cli"],
+            },
             "dependencies": {
                 "clap": { "version": "4", "optional": true },
                 "serde": { "workspace": true, "features": ["derive"] },
-                "@-/org.example.util": { "default-features": false },
+                "@-/org.example.util": { "features": ["quick"] },
             },
+            "dev-dependencies": { "tempfile": "3" },
             "build-dependencies": { "cc": "1.0" },
             "target": { "cfg(target_os = \"macos\")": { "dependencies": { "serde": "catalog:" } } },
         }),
         &[
-            ("+.rs", ""),
+            ("+.rs", WIRING),
             ("_native.rs", "fn main() {}\n"),
             ("build.rs", "pub fn main() {}\n"),
             ("__tests__/it.rs", ""),
+            ("__tests__/by-hand.rs", "fn main() {}\n"),
         ],
     );
     generate(root);
-    let text = fs::read_to_string(root.join("crates/org-example-native/Cargo.toml")).unwrap();
+    let text = read(root, "packages/Cargo.toml");
     assert_eq!(
         text,
-        r#"# Generated by flatcap from packages/org/example/native/package.json. Do not edit.
-# A crate of its own because it sets cargo.package.
+        r#"# Generated by flatcap from the package.json of 2 packages. Do not edit.
 [package]
-name = "org-example-native"
+name = "demo"
 version.workspace = true
 edition.workspace = true
-build = "build.rs"
-links = "z"
+license.workspace = true
+build = "-build.rs"
+
+[package.metadata.flatcap.org_example_native]
+path = "org/example/native"
 metadata = { "docs.rs" = { all-features = true } }
 
 [lib]
-path = "../../packages/org/example/native/+.rs"
-crate-type = ["cdylib", "rlib"]
+path = "-lib.rs"
 
 [[bin]]
 name = "native"
-path = "../../packages/org/example/native/_native.rs"
-required-features = ["cli"]
+path = "org/example/native/_native.rs"
+required-features = ["org_example_native", "cli"]
 
 [[test]]
-name = "it"
-path = "../../packages/org/example/native/__tests__/it.rs"
+name = "org_example_native_by_hand"
+path = "org/example/native/__tests__/by-hand.rs"
+harness = false
+required-features = ["org_example_native"]
+
+[[test]]
+path = "-tests.rs"
+name = "packages"
 
 [features]
-cli = ["dep:clap"]
-fast = ["org-example-util/fast"]
+default = ["all-packages", "all-libraries"]
+all-packages = ["org_example_native", "org_example_util", "org_example_util+default"]
+all-libraries = ["dep:bytes", "dep:cc", "dep:clap", "dep:serde", "serde?/derive"]
+cli = ["fast", "dep:clap"]
+fast = ["cli", "bytes?/std"]
+org_example_native = ["org_example_util", "org_example_util+default", "quick", "dep:cc", "dep:serde", "serde?/derive"]
+org_example_util = ["dep:bytes"]
+"org_example_util+default" = ["quick"]
+quick = []
 
 [dependencies]
+bytes = { version = "1", optional = true }
 clap = { version = "4", optional = true }
-org-example-util = { path = "../org-example-util", default-features = false }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = "3"
 
 [build-dependencies]
-cc = "1.0"
+cc = { version = "1.0", optional = true }
 
-[target."cfg(target_os = \"macos\")".dependencies]
-serde.workspace = true
+[target.'cfg(target_os = "macos")'.dependencies]
+serde = { workspace = true, optional = true }
 "#
     );
-    assert!(text.parse::<toml::Table>().is_ok());
+    manifest(root);
 }
 
 #[test]
-fn packages_of_one_crate_share_its_dependencies() {
+fn packages_share_the_dependencies_of_the_crate() {
     let dir = root();
     let root = dir.path();
     package(
@@ -428,21 +482,23 @@ fn packages_of_one_crate_share_its_dependencies() {
     nested(json!({ "version": "2" }));
     let refused = problems(root);
     assert!(
-        refused.contains("serde must be listed the same way as in @-/org.example.a"),
+        refused.contains("list serde with the same version and source as @-/org.example.a does"),
         "{refused}"
     );
-    // a wants serde's default features, so the crate they share has them.
+    // a wants serde's default features, so the crate has them.
     nested(json!({ "version": "1", "default-features": false, "features": ["rc", "derive"] }));
     generate(root);
-    let text = fs::read_to_string(root.join("crates/org-example-a-layer1/Cargo.toml")).unwrap();
-    assert!(
-        text.contains("serde = { version = \"1\", features = [\"derive\", \"rc\"] }"),
-        "{text}"
-    );
-    assert!(
-        text.contains("[target.\"cfg(unix)\".dependencies]\nlibc = \"0.2\""),
-        "{text}"
-    );
+    let text = read(root, "packages/Cargo.toml");
+    for expected in [
+        "serde = { version = \"1\", features = [\"derive\"], optional = true }",
+        "[target.'cfg(unix)'.dependencies]\nlibc = { version = \"0.2\", optional = true }",
+        // What only one of them wants is there only with that package.
+        "org_example_a = [\"org_example_a_b\", \"dep:serde\"]",
+        "org_example_a_b = [\"dep:libc\", \"dep:serde\", \"serde?/rc\"]",
+        "all-libraries = [\"dep:libc\", \"dep:serde\", \"serde?/rc\"]",
+    ] {
+        assert!(text.contains(expected), "{expected}\n---\n{text}");
+    }
 }
 
 #[test]
@@ -451,28 +507,37 @@ fn conditional_dependencies_are_conditional_in_the_wiring() {
     let root = dir.path();
     package(root, "util", json!({}), &[("+.rs", "")]);
     package(root, "gpu", json!({}), &[("+.rs", "")]);
-    package(
-        root,
-        "a",
-        json!({
-            "features": { "gpu": ["dep:@-/org.example.gpu"] },
-            "dependencies": { "@-/org.example.gpu": { "optional": true } },
-            "dev-dependencies": { "@-/org.example.util": "workspace:*" },
-            "target": { "cfg(windows)": { "dependencies": { "@-/org.example.util": "workspace:*" } } },
-        }),
-        &[("+.rs", WIRING)],
-    );
-    generate(root);
-    let text = fs::read_to_string(root.join("packages/org/example/a/-packages.rs")).unwrap();
-    assert_eq!(
-        text,
-        "// Generated by flatcap from package.json. Do not edit.\n\n#[cfg(feature = \"gpu\")]\n#[allow(unused_imports, hidden_glob_reexports)]\nuse ::org_example_gpu;\n\n#[cfg(any(test, windows))]\n#[allow(unused_imports, hidden_glob_reexports)]\nuse ::org_example_util;\n"
-    );
-    let manifest = fs::read_to_string(root.join("crates/org-example-a/Cargo.toml")).unwrap();
+    let a = |features: Value| {
+        package(
+            root,
+            "a",
+            json!({
+                "features": features,
+                "dependencies": { "@-/org.example.gpu": { "optional": true } },
+                "dev-dependencies": { "@-/org.example.util": "workspace:*" },
+                "target": { "cfg(windows)": { "dependencies": { "@-/org.example.util": "workspace:*" } } },
+            }),
+            &[("+.rs", WIRING)],
+        );
+    };
+    a(json!({}));
+    let refused = problems(root);
     assert!(
-        manifest.contains("gpu = [\"dep:org-example-gpu\"]"),
-        "{manifest}"
+        refused.contains("@-/org.example.gpu is optional, but no feature of this package has"),
+        "{refused}"
     );
+    a(json!({ "gpu": ["dep:@-/org.example.gpu"] }));
+    generate(root);
+    assert_eq!(
+        read(root, "packages/org/example/a/-packages.rs"),
+        "// Generated by flatcap from package.json. Do not edit.\n\n#[cfg(feature = \"gpu\")]\n#[allow(unused_imports, hidden_glob_reexports)]\nuse crate::org_example_gpu;\n\n#[cfg(any(test, windows))]\n#[allow(unused_imports, hidden_glob_reexports)]\nuse crate::org_example_util;\n"
+    );
+    assert_eq!(feature(root, "gpu"), ["org_example_gpu"]);
+    assert_eq!(feature(root, "org_example_a"), [""; 0]);
+    assert_eq!(feature(root, "org_example_a+windows"), ["org_example_util"]);
+    cargo(root, &["check", "--features", "gpu"]);
+    let shown = view(root, &["check", "a", "--", "--features", "gpu"]);
+    assert!(shown.contains("with 1 package that it needs"), "{shown}");
 }
 
 #[test]
@@ -486,14 +551,19 @@ fn what_cannot_be_generated_is_explained() {
         "b",
         json!({
             "profile": {},
+            "lib": { "crate-type": ["cdylib"] },
+            "lints": { "workspace": true },
             "package": { "name": "b" },
+            "features": { "all-packages": [], "x": ["y", "@-/org.example.a/z"] },
             "dependencies": {
                 "@-/org.example.a._inner": "workspace:*",
+                "@-/org.example.a": { "public": true, "features": ["w"] },
                 "@-/org.example.missing": "workspace:*",
                 "org-example-a": "1",
                 "serde": "catalog:",
                 "local": { "path": "../local" },
             },
+            "target": { "x86_64-pc-windows-msvc": { "dependencies": {} } },
         }),
         &[("+.rs", "")],
     );
@@ -511,8 +581,16 @@ fn what_cannot_be_generated_is_explained() {
     for expected in [
         "a/package.json: cargo.crate is not a key flatcap knows",
         "b/package.json: cargo.profile is not a key flatcap knows",
-        "b/package.json: remove cargo.package.name; the crate is named org-example-b",
+        "b/package.json: remove cargo.lib: every package is a module of the crate demo",
+        "b/package.json: remove cargo.lints",
+        "b/package.json: remove cargo.package.name",
         "@-/org.example.a._inner is protected to @-/org.example.a and its descendants",
+        "@-/org.example.a is a module of the same crate, so public has no effect there",
+        "@-/org.example.a has no feature w",
+        "cargo.features: all-packages is a name that flatcap uses",
+        "cargo.features: y is neither a feature of this package nor of one it lists",
+        "@-/org.example.a/z is neither a feature of this package nor of one it lists",
+        "cargo.target: write x86_64-pc-windows-msvc as a cfg(…) expression",
         "@-/org.example.missing is not a package of this workspace",
         "list org-example-a as @-/org.example.a",
         "serde is missing from the root [workspace.dependencies]",
@@ -527,61 +605,52 @@ fn what_cannot_be_generated_is_explained() {
     }
 }
 
-fn uses(names: &[&str]) -> Value {
-    let list = names
-        .iter()
-        .map(|n| (format!("@-/org.example.{n}"), json!("workspace:*")));
-    json!({ "dependencies": Value::Object(list.collect()) })
+#[test]
+fn names_that_would_clash_in_one_crate_are_refused() {
+    let dir = root();
+    let root = dir.path();
+    let bin = |features: Value| json!({ "bin": [{ "name": "tool", "path": "_tool.rs" }], "features": features });
+    let files = [("+.rs", ""), ("_tool.rs", "fn main() {}\n")];
+    package(root, "a", bin(json!({ "org_example_b": [] })), &files);
+    package(root, "b", bin(json!({})), &files);
+    package(root, "c/_d", json!({}), &[("+.rs", "")]);
+    package(root, "c/d", json!({}), &[("+.rs", "")]);
+    let refused = problems(root);
+    for expected in [
+        "b/package.json: its cargo.bin tool has the same name as @-/org.example.a; rename one",
+        "b/package.json: it has the name of a cargo.features entry as @-/org.example.a; rename one",
+        "c/d/package.json: its Rust module would have the same name as @-/org.example.c._d",
+    ] {
+        assert!(
+            refused.contains(expected),
+            "{expected}\n--- in ---\n{refused}"
+        );
+    }
 }
 
 #[test]
-fn a_layer_rises_where_dependencies_leave_the_folder() {
+fn folders_may_depend_on_each_other_and_packages_may_not() {
     let dir = root();
     let root = dir.path();
-    // a/part uses b, and b uses a: no package cycle, but there would be one between two whole folders.
+    // a/part uses b, and b uses a. No crate boundary turns that into a circle.
     package(root, "a", uses(&["a.leaf"]), &[("+.rs", WIRING)]);
     package(root, "a/leaf", json!({}), &[("+.rs", "")]);
-    package(
-        root,
-        "a/part",
-        uses(&["b", "a.part.inner"]),
-        &[("+.rs", WIRING)],
-    );
-    package(root, "a/part/inner", uses(&["b"]), &[("+.rs", WIRING)]);
+    package(root, "a/part", uses(&["b"]), &[("+.rs", WIRING)]);
     package(root, "b", uses(&["a"]), &[("+.rs", WIRING)]);
-    // c/native has to be a crate, and sits between c/shared and c.
-    package(
-        root,
-        "c",
-        uses(&["c.native", "c.shared"]),
-        &[("+.rs", WIRING)],
-    );
-    package(
-        root,
-        "c/native",
-        json!({ "features": {}, "dependencies": { "@-/org.example.c.shared": "workspace:*" } }),
-        &[("+.rs", WIRING)],
-    );
-    package(root, "c/shared", json!({}), &[("+.rs", "")]);
     generate(root);
-    let expected = ["a-layer1", "a-layer2", "b", "c", "c-native", "c-shared"]
-        .map(|n| format!("org-example-{n}"));
-    assert_eq!(crates(root), expected);
-    let library = |name: &str| {
-        fs::read_to_string(root.join(format!("crates/org-example-{name}/lib.rs"))).unwrap()
-    };
-    assert!(library("a-layer1").contains("pub mod org_example_a;"));
-    assert!(library("a-layer1").contains("pub mod org_example_a_leaf;"));
-    assert!(library("a-layer2").contains("pub mod org_example_a_part;"));
     cargo(root, &["check", "--workspace"]);
+
+    package(root, "a/leaf", uses(&["b"]), &[("+.rs", WIRING)]);
+    let (status, _, refused) = flatcap(root, &["generate"]);
+    assert_eq!(status, 1);
+    assert!(refused.contains("these packages depend on each other: @-/org.example.a -> @-/org.example.a.leaf -> @-/org.example.b -> @-/org.example.a"), "{refused}");
 }
 
 #[test]
-fn a_package_its_own_tests_come_back_to_is_a_crate_alone() {
+fn the_tests_of_a_package_may_use_what_uses_it() {
     let dir = root();
     let root = dir.path();
-    // a's tests use a/testing, which uses a and a/other. If a and a/other shared a crate, a's tests would
-    // compile it again and meet two different Other types.
+    // a's tests use a/testing, which uses a.
     let code = "mod code;\npub use code::take;\n";
     let source = "use super::org_example_a_other::Other;\n\npub fn take(_: Other) {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn takes() {\n        super::take(super::super::org_example_a_testing::make());\n    }\n}\n";
     let mut cargo_field = uses(&["a.other"]);
@@ -596,275 +665,394 @@ fn a_package_its_own_tests_come_back_to_is_a_crate_alone() {
         root,
         "a/other",
         json!({}),
-        &[
-            ("+.rs", "mod other;\npub use other::Other;\n"),
-            ("other.rs", "pub struct Other;\n"),
-        ],
+        &[("+.rs", "pub struct Other;\n")],
     );
-    let make = "pub fn make() -> super::org_example_a_other::Other {\n    super::org_example_a::take(super::org_example_a_other::Other);\n    super::org_example_a_other::Other\n}\n";
+    let make = "pub fn make() -> org_example_a_other::Other {\n    org_example_a::take(org_example_a_other::Other);\n    org_example_a_other::Other\n}\n";
     package(
         root,
         "a/testing",
         uses(&["a", "a.other"]),
-        &[
-            ("+.rs", &format!("{WIRING}mod make;\npub use make::make;\n")),
-            ("make.rs", make),
-        ],
+        &[("+.rs", &format!("{WIRING}{make}"))],
     );
     generate(root);
-    assert_eq!(
-        crates(root),
-        [
-            "org-example-a",
-            "org-example-a-other",
-            "org-example-a-testing"
-        ]
+    let named = "org_example_a::code::tests::takes ... ok";
+    assert!(cargo(root, &["test", "--workspace"]).contains(named));
+    // Its tests alone need a/testing, which it does not turn on itself.
+    assert_eq!(feature(root, "org_example_a"), ["org_example_a_other"]);
+    let folder = root.join("packages/org/example/a");
+    let tests = view(&folder, &["test"]);
+    assert!(tests.contains(named), "{tests}");
+    assert!(tests.contains("with 2 packages that it needs"), "{tests}");
+    let checked = view(&folder, &["check"]);
+    assert!(
+        checked.contains("with 1 package that it needs"),
+        "{checked}"
     );
-    assert!(cargo(root, &["test", "--workspace"]).contains("code::tests::takes ... ok"));
 }
 
-#[test]
-fn crates_outside_the_packages_name_a_package_as_before() {
-    let dir = root();
-    let root = dir.path();
-    package(root, "a", uses(&["a.b"]), &[("+.rs", WIRING)]);
-    package(
-        root,
-        "a/b",
-        json!({}),
-        &[
-            ("+.rs", "mod b;\npub use b::b;\n"),
-            ("b.rs", "pub fn b() -> u32 {\n    7\n}\n"),
-        ],
-    );
-    // link is a crate that Cargo.toml describes, and a/top uses it: a/top must sit above a and a/b.
-    package(
-        root,
-        "a/top",
-        json!({ "dependencies": { "link": "catalog:" } }),
-        &[("+.rs", "")],
-    );
+/// A crate outside packagesDir, with the features it takes.
+fn app(root: &Path, dependencies: &str, main: &str) {
     write(
         root,
         "Cargo.toml",
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\", \"apps/app\"]\n\n[workspace.package]\nedition = \"2024\"\n\n[workspace.dependencies]\nlink = { path = \"apps/link\" }\norg-example-a-b = { path = \"crates/org-example-a-b\" }\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"packages\", \"apps/*/crates/*\"]\n\n[workspace.package]\nedition = \"2024\"\n\n[workspace.dependencies]\ndemo = { package = \"demo-apps\", path = \"packages/-apps\" }\n",
     );
-    write(root, "apps/app/Cargo.toml", "[package]\nname = \"app\"\nedition.workspace = true\n\n[dependencies]\norg-example-a-b.workspace = true\n");
-    write(
-        root,
-        "apps/app/src/main.rs",
-        "fn main() {\n    println!(\"{}\", org_example_a_b::b());\n}\n",
-    );
-    write(root, "apps/link/Cargo.toml", "[package]\nname = \"link\"\nedition = \"2024\"\n\n[dependencies]\norg-example-a-b = { path = \"../../crates/org-example-a-b\" }\n");
-    write(
-        root,
-        "apps/link/src/lib.rs",
-        "pub use org_example_a_b::b;\n",
-    );
-    generate(root);
-    assert_eq!(
-        crates(root),
-        [
-            "org-example-a-b",
-            "org-example-a-layer1",
-            "org-example-a-top"
-        ]
-    );
-    assert_eq!(cargo(root, &["run", "-p", "app"]), "7\n");
+    let manifest = format!("[package]\nname = \"app\"\nedition.workspace = true\n\n{dependencies}");
+    write(root, "apps/one/crates/app/Cargo.toml", &manifest);
+    write(root, "apps/one/crates/app/src/main.rs", main);
 }
 
 #[test]
-fn packages_that_depend_on_each_other_are_refused() {
+fn a_crate_outside_the_packages_lists_the_ones_it_uses() {
     let dir = root();
     let root = dir.path();
+    let number = |n: u32| format!("pub fn n() -> u32 {{\n    {n}\n}}\n");
     package(
         root,
         "a",
-        json!({ "dependencies": { "@-/org.example.b": "workspace:*" } }),
-        &[("+.rs", "")],
+        uses(&["a.b"]),
+        &[(
+            "+.rs",
+            &format!("{WIRING}pub fn n() -> u32 {{\n    org_example_a_b::n() + 1\n}}\n"),
+        )],
     );
+    package(root, "a/b", json!({}), &[("+.rs", &number(7))]);
+    package(root, "a/c", json!({}), &[("+.rs", &number(1))]);
+    // This one would not compile, and the app has nothing to do with it.
     package(
         root,
-        "b",
-        json!({ "dependencies": { "@-/org.example.a": "workspace:*" } }),
-        &[("+.rs", "")],
+        "broken",
+        json!({}),
+        &[("+.rs", "compile_error!(\"broken\");\n")],
     );
-    let refused = problems(root);
-    assert!(refused.contains("these packages depend on each other: @-/org.example.a -> @-/org.example.b -> @-/org.example.a"), "{refused}");
+    app(
+        root,
+        "[dependencies]\n# The packages.\ndemo = { workspace = true, features = [\"org_example_a_c\"] } # these\n",
+        "use demo::{org_example_a as a, org_example_a_b::n};\n\nfn main() {\n    println!(\"{}\", a::n() + n() + ::org_example_a_b::n());\n}\n",
+    );
+    let before = read(root, "apps/one/crates/app/Cargo.toml");
+    let args = [
+        "check",
+        "--rule",
+        "rust-packages",
+        "--rule",
+        "movable-rust-packages",
+    ];
+    let (_, shown, _) = flatcap(root, &args);
+    for expected in [
+        "the features of dependencies.demo must list the packages the code uses: add org_example_a, org_example_a_b.",
+        "the features of dependencies.demo list packages that the code does not use: remove org_example_a_c.",
+        "org_example_a_b is a module, not a crate: write demo::org_example_a_b.",
+    ] {
+        assert!(shown.contains(expected), "{expected}\n---\n{shown}");
+    }
+    fix(root);
+    assert_eq!(
+        read(root, "apps/one/crates/app/Cargo.toml"),
+        before.replace(
+            "[\"org_example_a_c\"]",
+            "[\"org_example_a_c\", \"org_example_a\", \"org_example_a_b\"]"
+        )
+    );
+    generate(root);
+    assert_eq!(cargo(root, &["run", "-p", "app"]), "22\n");
+
+    // Its tests can have a list of their own.
+    let tested = "[dependencies]\ndemo = { workspace = true, features = [\"org_example_a\"] }\n\n[dev-dependencies]\ndemo = { workspace = true, features = [] }\n";
+    app(
+        root,
+        tested,
+        "fn main() {\n    demo::org_example_a::n();\n}\n",
+    );
+    write(
+        root,
+        "apps/one/crates/app/tests/it.rs",
+        "#[test]\nfn it() {\n    assert_eq!(demo::org_example_a_c::n(), 1);\n}\n",
+    );
+    let (_, shown, _) = flatcap(root, &args);
+    assert!(shown.contains("the features of dev-dependencies.demo must list the packages the code uses: add org_example_a_c."), "{shown}");
+    fix(root);
+    assert_eq!(flatcap(root, &args).0, 0);
+    assert!(cargo(root, &["test", "-p", "app"]).contains("it ... ok"));
+
+    // The crate with all of them does not follow the platform.
+    app(
+        root,
+        "[dependencies]\ndemo = { path = \"../../../../packages\" }\n",
+        "fn main() {\n    demo::org_example_a_c::n();\n}\n",
+    );
+    let (_, shown, _) = flatcap(root, &args);
+    assert!(
+        shown.contains("dependencies.demo takes the packages of every platform. Depend on packages/-apps instead"),
+        "{shown}"
+    );
 }
 
 #[test]
-fn a_package_that_reaches_itself_is_refused_unless_only_tests_do() {
+fn a_crate_gets_what_its_platform_needs() {
     let dir = root();
     let root = dir.path();
+    let here = format!("cfg(target_os = \"{}\")", std::env::consts::OS);
+    let wired = |code: &str| format!("{WIRING}{code}");
+    let one = "pub fn n() -> u32 {\n    1\n}\n";
+    let wrong = "compile_error!(\"not for this platform\");\n";
+    // window has a half for each platform, and the one for this has a part that browsers lack.
+    package(
+        root,
+        "window",
+        json!({
+            "features": { "default": ["shots"], "shots": ["dep:@-/org.example.shots"] },
+            "dependencies": { "@-/org.example.shots": { "optional": true } },
+            "target": {
+                &here: { "dependencies": { "@-/org.example.native": "workspace:*" } },
+                "cfg(target_arch=\"wasm32\")": { "dependencies": { "@-/org.example.web": "workspace:*" } },
+            },
+        }),
+        &[(
+            "+.rs",
+            &wired("pub fn n() -> u32 {\n    org_example_native::n()\n}\n"),
+        )],
+    );
+    package(
+        root,
+        "native",
+        json!({ "target": { "cfg(not(target_arch = \"wasm32\"))": { "dependencies": { "@-/org.example.disk": "workspace:*", "tool": "catalog:" } } } }),
+        &[(
+            "+.rs",
+            &wired("pub fn n() -> u32 {\n    org_example_disk::n() + tool::N\n}\n"),
+        )],
+    );
+    package(root, "disk", json!({}), &[("+.rs", one)]);
+    let web = json!({ "dependencies": { "tool": { "workspace": true, "features": ["web"] } } });
+    package(root, "web", web, &[("+.rs", wrong)]);
+    package(root, "shots", json!({}), &[("+.rs", wrong)]);
+    let user =
+        json!({ "dependencies": { "@-/org.example.window": { "default-features": false } } });
+    let code = "pub fn n() -> u32 {\n    org_example_window::n()\n}\n";
+    package(root, "user", user, &[("+.rs", &wired(code))]);
+    app(
+        root,
+        "[dependencies]\ndemo = { workspace = true, features = [\"org_example_user\"] }\n",
+        "fn main() {\n    println!(\"{}\", demo::org_example_user::n());\n}\n",
+    );
     write(
         root,
-        "Cargo.toml",
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]\nedition = \"2024\"\n\n[workspace.dependencies]\nlink = { path = \"apps/link\" }\n",
+        "libs/tool/Cargo.toml",
+        "[package]\nname = \"tool\"\nedition = \"2024\"\n[features]\nweb = []\n[lints]\n",
     );
-    let link = |table: &str| {
-        let manifest = format!("[package]\nname = \"link\"\nedition = \"2024\"\n\n[{table}]\norg-example-a = {{ path = \"../../crates/org-example-a\" }}\n");
-        let code = match table {
-            "dependencies" => "use org_example_a as _;\n",
-            _ => "#[cfg(test)]\nuse org_example_a as _;\n",
-        };
-        write(root, "apps/link/Cargo.toml", &manifest);
-        write(root, "apps/link/src/lib.rs", code);
+    write(
+        root,
+        "libs/tool/src/lib.rs",
+        "pub const N: u32 = 1 + cfg!(feature = \"web\") as u32;\n",
+    );
+    let manifest = read(root, "Cargo.toml") + "tool = { path = \"libs/tool\" }\n";
+    write(root, "Cargo.toml", &manifest);
+    generate(root);
+    assert_eq!(findings(root), []);
+    assert_eq!(cargo(root, &["run", "-p", "app"]), "2\n");
+
+    let tree = |target: &str| {
+        let args = [
+            "tree", "-p", "app", "-e", "normal", "--prefix", "none", "--target", target,
+        ];
+        let shown = cargo(root, &[&args[..], &["-f", "{p} {f}"]].concat());
+        let lines = shown.lines().map(|line| {
+            let (name, rest) = line.split_once(' ').unwrap();
+            let features = rest.rsplit_once(") ").map_or("", |(_, features)| features);
+            (
+                name.to_string(),
+                features.trim_end_matches(" (*)").to_string(),
+            )
+        });
+        lines.collect::<BTreeMap<String, String>>()
     };
-    let a = |table: &str| {
-        let mut cargo = json!({});
-        cargo[table] = json!({ "link": "catalog:" });
-        let code = match table {
-            "dependencies" => "use link as _;\n",
-            _ => "#[cfg(test)]\nuse link as _;\n",
-        };
-        package(root, "a", cargo, &[("+.rs", code)]);
+    let web = tree("wasm32-unknown-unknown");
+    assert_eq!(
+        web["demo"],
+        "org_example_user,org_example_web,org_example_window,org_example_window+wasm32"
+    );
+    assert_eq!(web["tool"], "web");
+    let other = tree("x86_64-unknown-freebsd");
+    assert_eq!(other["demo"], "org_example_user,org_example_window");
+    assert!(!other.contains_key("tool"));
+
+    // So does the command, with the package's default features only where they are asked for.
+    let shown = view(root, &["check", "user"]);
+    assert!(shown.contains("with 3 packages that it needs"), "{shown}");
+    let (status, _, shown) = flatcap(root, &["cargo", "check", "window"]);
+    assert_ne!(status, 0);
+    assert!(shown.contains("not for this platform"), "{shown}");
+
+    // A condition that nothing has any more takes its crate with it.
+    let crates = || {
+        let folders = fs::read_dir(root.join("packages/-apps")).unwrap();
+        let names = folders.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<String> = names.filter(|name| !name.contains('.')).collect();
+        names.sort();
+        names
     };
-    package(root, "a/b", json!({}), &[("+.rs", "")]);
-    a("dependencies");
-    link("dependencies");
+    // No such computer has wasm32, so nothing needs one for both.
+    let mut expected = [std::env::consts::OS, "not-wasm32", "wasm32"];
+    expected.sort();
+    assert_eq!(crates(), expected);
+    fs::remove_dir_all(root.join("packages/org/example/window")).unwrap();
+    fs::remove_dir_all(root.join("packages/org/example/user")).unwrap();
+    generate(root);
+    assert_eq!(crates(), ["not-wasm32"]);
+}
+
+#[test]
+fn a_test_or_binary_names_packages_through_the_crate() {
+    let dir = root();
+    let root = dir.path();
+    package(
+        root,
+        "base",
+        json!({}),
+        &[("+.rs", "pub fn one() -> u8 {\n    1\n}\n")],
+    );
+    package(
+        root,
+        "other",
+        json!({}),
+        &[("+.rs", "pub fn two() -> u8 {\n    2\n}\n")],
+    );
+    let bin = "use org_example_a::three;\n\nfn main() {\n    println!(\"{}\", three() + org_example_base::one());\n}\n";
+    let test = "mod support;\nuse org_example_a::three;\nuse support::four;\n\nmod inner {\n    #[test]\n    fn adds_up() {\n        assert_eq!(super::three() + 1, super::four());\n        assert_eq!(crate::support::four(), 4);\n    }\n}\n";
+    let mut cargo_field = uses(&["base"]);
+    cargo_field["bin"] = json!([{ "name": "say", "path": "_say.rs" }]);
+    cargo_field["test"] = json!([{ "name": "adds-up", "path": "__tests__/adds-up.rs" }]);
+    package(
+        root,
+        "a",
+        cargo_field,
+        &[
+            (
+                "+.rs",
+                &format!("{WIRING}pub fn three() -> u8 {{\n    org_example_base::one() + 2\n}}\n"),
+            ),
+            ("_say.rs", bin),
+            ("__tests__/adds-up.rs", test),
+            (
+                "__tests__/support.rs",
+                "pub fn four() -> u8 {\n    org_example_a::three() + 1\n}\n",
+            ),
+        ],
+    );
+    generate(root);
+    let mut found = findings(root);
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    let expected = [
+        ("cratePackage", "a/__tests__/adds-up.rs:2"),
+        ("cratePath", "a/__tests__/adds-up.rs:9"),
+        ("cratePackage", "a/__tests__/support.rs:2"),
+        ("cratePackage", "a/_say.rs:1"),
+        ("cratePackage", "a/_say.rs:4"),
+    ]
+    .map(|(id, at)| (id.to_string(), at.to_string()));
+    assert_eq!(found, expected);
+    fix(root);
+    assert_eq!(findings(root), []);
+    assert!(read(root, "packages/org/example/a/__tests__/adds-up.rs")
+        .contains("super::support::four(), 4"));
+    assert_eq!(cargo(root, &["run"]), "4\n");
+    let tests = cargo(root, &["test", "--workspace"]);
+    assert!(
+        tests.contains("org_example_a::adds_up::inner::adds_up ... ok"),
+        "{tests}"
+    );
+
+    // What such a file uses, package.json has to list too.
+    write(
+        root,
+        "packages/org/example/a/_say.rs",
+        "fn main() {\n    demo::org_example_other::two();\n}\n",
+    );
+    let undeclared = ("undeclaredPackage".to_string(), "a/_say.rs:2".to_string());
+    assert_eq!(findings(root), [undeclared]);
+}
+
+#[test]
+fn a_package_can_export_a_macro() {
+    let dir = root();
+    let root = dir.path();
+    let entry = "#[macro_export]\nmacro_rules! seven {\n    () => {\n        7\n    };\n}\npub use seven;\n";
+    package(root, "macros", json!({}), &[("+.rs", entry)]);
+    let user = format!("{WIRING}pub fn n() -> u8 {{\n    org_example_macros::seven!()\n}}\n");
+    package(root, "a", uses(&["macros"]), &[("+.rs", &user)]);
+    generate(root);
+    assert_eq!(findings(root), []);
+    cargo(root, &["check", "--workspace"]);
+}
+
+#[test]
+fn an_attribute_of_the_whole_crate_is_a_setting() {
+    let dir = root();
+    let root = dir.path();
+    let entry = "#![recursion_limit = \"256\"]\n#![allow(dead_code)]\n\nfn unused() {}\n";
+    package(root, "a", json!({}), &[("+.rs", entry)]);
     let refused = problems(root);
     assert!(
         refused
-            .contains("these packages depend on each other: @-/org.example.a -> @-/org.example.a."),
+            .contains("#![recursion_limit] is about the whole crate: move it to crate.attributes"),
         "{refused}"
     );
-
-    // The tests of link use a, so nothing goes in a circle.
-    link("dev-dependencies");
+    package(root, "a", json!({}), &[("+.rs", &entry[28..])]);
+    settings(root, r#","attributes":["recursion_limit = \"256\""]"#);
     generate(root);
-    assert_eq!(crates(root), ["org-example-a", "org-example-a-layer1"]);
-    cargo(root, &["check", "--workspace"]);
-
-    // The tests of a use link, which uses a: Cargo allows it, and a has its crate to itself.
-    a("dev-dependencies");
-    link("dependencies");
-    generate(root);
-    assert_eq!(crates(root), ["org-example-a", "org-example-a-b"]);
-    cargo(root, &["check", "--workspace", "--tests"]);
-}
-
-#[test]
-fn a_package_that_exports_a_macro_is_a_crate() {
-    let dir = root();
-    let root = dir.path();
-    package(root, "a", json!({}), &[("+.rs", "")]);
-    package(
-        root,
-        "a/macros",
-        json!({}),
-        &[(
-            "+.rs",
-            "#[macro_export]\nmacro_rules! m {\n    () => {};\n}\n",
-        )],
-    );
-    generate(root);
-    assert_eq!(crates(root), ["org-example-a", "org-example-a-macros"]);
-}
-
-#[test]
-fn a_package_with_an_attribute_of_the_whole_crate_is_a_crate() {
-    let dir = root();
-    let root = dir.path();
-    let conditional = "#![cfg_attr(all(), no_std)]\n#![allow(dead_code)]\n";
-    package(root, "a", json!({}), &[("+.rs", "")]);
-    package(
-        root,
-        "a/deep",
-        json!({}),
-        &[("+.rs", "#![recursion_limit = \"256\"]\n")],
-    );
-    package(
-        root,
-        "a/plain",
-        json!({}),
-        &[("+.rs", "#![allow(dead_code)]\n")],
-    );
-    package(root, "a/small", json!({}), &[("+.rs", conditional)]);
-    generate(root);
-    let names = ["deep", "layer1", "small"].map(|n| format!("org-example-a-{n}"));
-    assert_eq!(crates(root), names);
-    let manifest = fs::read_to_string(root.join("crates/org-example-a-deep/Cargo.toml")).unwrap();
+    let library = read(root, "packages/-lib.rs");
     assert!(
-        manifest.contains("because it sets #![recursion_limit]."),
-        "{manifest}"
+        library.starts_with(
+            "// Generated by flatcap. Do not edit.\n#![recursion_limit = \"256\"]\n\n"
+        ),
+        "{library}"
     );
     cargo(root, &["check", "--workspace"]);
 }
 
 #[test]
-fn a_package_for_other_platforms_can_share_a_crate() {
+fn a_package_can_be_for_other_platforms() {
     let dir = root();
     let root = dir.path();
     let other = if cfg!(windows) { "unix" } else { "windows" };
     let gated = format!("#![cfg({other})]\n\npub fn f() {{}}\n");
+    let entry = format!("{WIRING}pub use org_example_a_gated as gated;\n");
     package(
         root,
         "a",
         uses(&["a.gated", "a.tests"]),
-        &[(
-            "+.rs",
-            "include!(\"-packages.rs\");\npub use org_example_a_gated as gated;\n",
-        )],
+        &[("+.rs", &entry)],
     );
     package(root, "a/gated", json!({}), &[("+.rs", &gated)]);
-    // Another crate never sees cfg(test) of this one.
     package(root, "a/tests", json!({}), &[("+.rs", "#![cfg(test)]\n")]);
-    package(root, "a/last", json!({}), &[("+.rs", "")]);
-    package(root, "b", uses(&["a.gated"]), &[("+.rs", WIRING)]);
-    let mut bin = uses(&["a.gated"]);
-    bin["bin"] = json!([{ "name": "bin", "path": "_bin.rs" }]);
-    package(
-        root,
-        "bin",
-        bin,
-        &[("+.rs", WIRING), ("_bin.rs", "fn main() {}\n")],
-    );
     generate(root);
-    assert_eq!(
-        crates(root),
-        ["a", "a-gated", "a-layer1", "a-tests", "b", "bin"].map(|n| format!("org-example-{n}"))
-    );
-    let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
-    let empty = format!("\n#[cfg(not({other}))]\npub mod org_example_a_gated {{}}\n");
-    assert!(read("crates/org-example-a-layer1/lib.rs").contains(&empty));
-    assert!(!read("packages/org/example/b/-packages.rs").contains("cfg"));
+    let empty = format!("\n#[cfg(all(feature = \"org_example_a_gated\", not({other})))]\npub mod org_example_a_gated {{}}\n");
+    assert!(read(root, "packages/-lib.rs").contains(&empty));
     cargo(root, &["check", "--workspace", "--tests"]);
-}
-
-#[test]
-fn every_crate_says_what_it_does_with_the_workspace_lints() {
-    let dir = root();
-    let root = dir.path();
-    package(root, "a", json!({}), &[("+.rs", "")]);
-    package(root, "a/b", json!({}), &[("+.rs", "")]);
-    let mut bin = uses(&["a.b"]);
-    bin["bin"] = json!([{ "name": "bin", "path": "_bin.rs" }]);
-    bin["lints"] = Value::Null;
-    package(
-        root,
-        "bin",
-        bin,
-        &[("+.rs", WIRING), ("_bin.rs", "fn main() {}\n")],
-    );
-    generate(root);
-    let end = |name: &str| {
-        let manifest = root.join(format!("crates/org-example-{name}/Cargo.toml"));
-        let text = fs::read_to_string(manifest).unwrap();
-        text.split_once("[lints]\n").unwrap().1.to_string()
-    };
-    // Several packages, one package under its own name, and one that leaves the lints out.
-    assert_eq!(end("a-layer1"), "workspace = true\n");
-    assert_eq!(end("a-b"), "workspace = true\n");
-    assert_eq!(end("bin"), "");
     cargo(root, &["check", "--workspace"]);
 }
 
 #[test]
-fn a_package_can_turn_on_its_own_features_for_its_tests() {
+fn the_crate_has_the_workspace_lints() {
     let dir = root();
     let root = dir.path();
-    let test = "#[test]\nfn sees_the_feature() {\n    assert_eq!(org_example_a::port(), 1);\n}\n";
+    package(root, "a", json!({}), &[("+.rs", "")]);
+    generate(root);
+    assert!(read(root, "packages/Cargo.toml").ends_with("\n[lints]\nworkspace = true\n"));
+    let cargo_toml = read(root, "Cargo.toml");
+    let (rest, _) = cargo_toml.split_once("\n[workspace.lints").unwrap();
+    write(root, "Cargo.toml", rest);
+    generate(root);
+    assert!(!read(root, "packages/Cargo.toml").contains("[lints]"));
+    cargo(root, &["check", "--workspace"]);
+}
+
+#[test]
+fn tests_can_turn_on_features_that_nothing_else_does() {
+    let dir = root();
+    let root = dir.path();
+    let test =
+        "#[test]\nfn sees_the_feature() {\n    assert_eq!(demo::org_example_a::port(), 1);\n}\n";
     let listing = |table: &str| {
         let mut cargo = json!({
             "features": { "test-support": [] },
@@ -879,21 +1067,25 @@ fn a_package_can_turn_on_its_own_features_for_its_tests() {
             &[("+.rs", code), ("__tests__/ports.rs", test)],
         );
     };
-    package(root, "a/b", json!({}), &[("+.rs", "")]);
     listing("dependencies");
     let refused = problems(root);
     assert!(
         refused.contains("cargo.dependencies lists the package itself"),
         "{refused}"
     );
-
     listing("dev-dependencies");
     generate(root);
-    assert_eq!(crates(root), ["org-example-a", "org-example-a-b"]);
-    let tested = cargo(root, &["test", "-p", "org-example-a"]);
+    let tested = cargo(root, &["test"]);
+    assert!(tested.contains("sees_the_feature ... ok"), "{tested}");
+    let tested = view(root, &["test", "a"]);
     assert!(tested.contains("sees_the_feature ... ok"), "{tested}");
     // Without its tests the feature is off.
-    cargo(root, &["check", "-p", "org-example-a"]);
+    write(
+        root,
+        "packages/org/example/a/+.rs",
+        "#[cfg(feature = \"test-support\")]\ncompile_error!(\"on\");\n",
+    );
+    cargo(root, &["check"]);
 }
 
 #[test]
@@ -947,19 +1139,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     generate(root);
 
     let runs = || fs::read_to_string(folder.join("runs.txt")).unwrap();
-    assert_eq!(cargo(root, &["run", "-p", "org-example-a"]), "one\n");
-    assert_eq!(cargo(root, &["run", "-p", "org-example-a"]), "one\n");
+    assert_eq!(cargo(root, &["run", "-p", "demo"]), "one\n");
+    assert_eq!(cargo(root, &["run", "-p", "demo"]), "one\n");
     assert_eq!(runs(), "x");
     // Cargo tells by the time of the change.
     std::thread::sleep(std::time::Duration::from_millis(1100));
     fs::write(folder.join("script/input.txt"), "two\n").unwrap();
-    assert_eq!(cargo(root, &["run", "-p", "org-example-a"]), "two\n");
+    assert_eq!(cargo(root, &["run", "-p", "demo"]), "two\n");
     assert_eq!(runs(), "xx");
 
-    // Without the script, its generated one goes too.
+    // Without any script, the generated one goes too.
     fs::remove_file(folder.join("build.rs")).unwrap();
     generate(root);
-    assert!(!root.join("crates/org-example-a/build.rs").exists());
+    assert!(!root.join("packages/-build.rs").exists());
 
     // One that fails says why.
     write(
@@ -980,45 +1172,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn what_a_build_script_uses_shares_no_crate_with_the_rest() {
+fn a_build_script_can_use_packages() {
     let dir = root();
     let root = dir.path();
-    package(root, "a", json!({}), &[("+.rs", "")]);
-    package(root, "a/left", json!({}), &[("+.rs", "")]);
+    let base = "pub const NAME: &str = \"SAID\";\n";
+    package(root, "base", json!({}), &[("+.rs", base)]);
+    let names =
+        format!("{WIRING}pub fn name() -> &'static str {{\n    org_example_base::NAME\n}}\n");
+    package(root, "names", uses(&["base"]), &[("+.rs", &names)]);
+    let script = "mod script {\n    pub fn name() -> &'static str {\n        org_example_names::name()\n    }\n}\n\npub fn main() {\n    println!(\"cargo::rustc-env={}=yes\", script::name());\n}\n";
     package(
         root,
-        "a/base",
-        json!({}),
-        &[("+.rs", "pub const NAME: &str = \"SAID\";\n")],
-    );
-    package(
-        root,
-        "a/names",
-        uses(&["a.base"]),
-        &[(
-            "+.rs",
-            "include!(\"-packages.rs\");\npub fn name() -> &'static str {\n    org_example_a_base::NAME\n}\n",
-        )],
-    );
-    package(
-        root,
-        "a/app",
-        json!({ "build-dependencies": { "@-/org.example.a.names": "workspace:*" } }),
+        "app",
+        json!({ "build-dependencies": { "@-/org.example.names": "workspace:*" } }),
         &[
             ("+.rs", "pub const SAID: &str = env!(\"SAID\");\n"),
-            (
-                "build.rs",
-                "pub fn main() {\n    println!(\"cargo::rustc-env={}=yes\", org_example_a_names::name());\n}\n",
-            ),
+            ("build.rs", script),
         ],
     );
+    package(
+        root,
+        "plain",
+        json!({}),
+        &[("+.rs", ""), ("build.rs", "pub fn main() {}\n")],
+    );
     generate(root);
-    let names = ["a-app", "a-base", "a-layer1", "a-names"].map(|n| format!("org-example-{n}"));
-    assert_eq!(crates(root), names);
-    let manifest = fs::read_to_string(root.join("crates/org-example-a-base/Cargo.toml")).unwrap();
-    let reason = "# A crate of its own because @-/org.example.a.app uses it at build time.";
-    assert!(manifest.contains(reason), "{manifest}");
+    let found = ("cratePackage".to_string(), "app/build.rs:3".to_string());
+    assert_eq!(findings(root), [found]);
+    fix(root);
+    assert!(read(root, "packages/org/example/app/build.rs")
+        .contains("super::super::org_example_names::name()"));
+    assert_eq!(findings(root), []);
+    // The library of app does not use them.
+    assert_eq!(feature(root, "org_example_app"), [""; 0]);
     cargo(root, &["check", "--workspace"]);
+    view(root, &["check", "app"]);
+    // Neither script is there for the others.
+    view(root, &["check", "names"]);
 }
 
 #[test]
@@ -1038,24 +1228,9 @@ fn a_package_can_also_get_another_through_a_glob() {
 }
 
 #[test]
-fn an_optional_dependency_is_a_crate() {
+fn unit_tests_in_their_own_file_follow_the_same_rules() {
     let dir = root();
     let root = dir.path();
-    let cargo = json!({
-        "features": { "extra": ["dep:@-/org.example.a.extra"] },
-        "dependencies": { "@-/org.example.a.extra": { "optional": true } },
-    });
-    package(root, "a", cargo, &[("+.rs", WIRING)]);
-    package(root, "a/extra", json!({}), &[("+.rs", "")]);
-    generate(root);
-    assert_eq!(crates(root), ["org-example-a", "org-example-a-extra"]);
-}
-
-#[test]
-fn unit_tests_in_their_own_file_do_not_make_a_crate() {
-    let dir = root();
-    let root = dir.path();
-    package(root, "a", json!({}), &[("+.rs", WIRING)]);
     let source = "pub fn one() -> u32 {\n    1\n}\n\n#[cfg(test)]\n#[path = \"__tests__/code.rs\"]\nmod tests;\n";
     let tests = "use super::one;\n\n#[test]\nfn is_one() {\n    assert_eq!(one(), 1);\n}\n";
     package(
@@ -1069,60 +1244,20 @@ fn unit_tests_in_their_own_file_do_not_make_a_crate() {
         ],
     );
     generate(root);
-    assert_eq!(crates(root), ["org-example-a-layer1"]);
     assert_eq!(findings(root), []);
     assert!(cargo(root, &["test", "--workspace"]).contains("code::tests::is_one ... ok"));
-    // The test file is part of the module, so the same rules hold for it.
+    let file = "packages/org/example/a/b/__tests__/code.rs";
     write(
         root,
-        "packages/org/example/a/b/__tests__/code.rs",
+        file,
         "use super::super::super::other;\nuse crate::x;\n",
     );
-    let found = findings(root);
-    assert!(
-        found.contains(&(
-            "outsidePath".to_string(),
-            "a/b/__tests__/code.rs:1".to_string()
-        )),
-        "{found:?}"
-    );
-    assert!(
-        found.contains(&(
-            "cratePath".to_string(),
-            "a/b/__tests__/code.rs:2".to_string()
-        )),
-        "{found:?}"
-    );
-}
-
-#[test]
-fn separate_crates_holds_folding_back_during_a_migration() {
-    let dir = root();
-    let root = dir.path();
-    package(root, "a", json!({}), &[("+.rs", "")]);
-    package(root, "a/old", json!({}), &[("+.rs", "")]);
-    package(root, "a/old/deep", json!({}), &[("+.rs", "")]);
-    let settings = |list: &str| {
-        write(
-            root,
-            "package.json",
-            &format!(
-                r#"{{"private":true,"workspaces":["packages/**"],"flatcap":{{"cratesDir":"crates","separateCrates":[{list}]}}}}"#
-            ),
-        );
-    };
-    settings(r#""org/example/a/old","org/example/gone""#);
-    assert!(problems(root).contains("remove org/example/gone from separateCrates"));
-    settings(r#""org/example/a/old""#);
-    generate(root);
-    assert_eq!(
-        crates(root),
-        [
-            "org-example-a",
-            "org-example-a-old",
-            "org-example-a-old-deep"
-        ]
-    );
+    let expected = [
+        ("outsidePath", "a/b/__tests__/code.rs:1"),
+        ("cratePath", "a/b/__tests__/code.rs:2"),
+    ]
+    .map(|(id, at)| (id.to_string(), at.to_string()));
+    assert_eq!(findings(root), expected);
 }
 
 #[test]
@@ -1130,30 +1265,183 @@ fn files_flatcap_did_not_write_are_left_alone() {
     let dir = root();
     let root = dir.path();
     package(root, "a", json!({}), &[("+.rs", "")]);
-    write(
-        root,
-        "crates/org-example-a/Cargo.toml",
-        "[package]\nname = \"mine\"\n",
-    );
-    write(
-        root,
-        "crates/other/Cargo.toml",
-        "[package]\nname = \"other\"\n",
-    );
+    let mine = "[package]\nname = \"mine\"\n";
+    write(root, "packages/Cargo.toml", mine);
     let (status, _, stderr) = flatcap(root, &["generate"]);
     assert_eq!(status, 1);
     assert!(
-        stderr.contains("crates/org-example-a/Cargo.toml is in the way"),
+        stderr.contains("packages/Cargo.toml is in the way"),
         "{stderr}"
     );
+    assert_eq!(read(root, "packages/Cargo.toml"), mine);
+    assert!(!root.join("packages/-lib.rs").exists());
+}
+
+#[test]
+fn the_root_manifest_needs_the_crate_and_an_edition() {
+    let dir = root();
+    let root = dir.path();
+    package(root, "a", json!({}), &[("+.rs", "")]);
+    write(root, "Cargo.toml", "[workspace]\nmembers = []\n");
+    let refused = problems(root);
     assert!(
-        stderr.contains("crates/other/Cargo.toml was not generated by flatcap"),
-        "{stderr}"
+        refused.contains("[workspace].members must include \"packages\""),
+        "{refused}"
     );
     assert!(
-        fs::read_to_string(root.join("crates/org-example-a/Cargo.toml"))
-            .unwrap()
-            .contains("mine")
+        refused.contains("[workspace.package] must set edition"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn cargo_runs_for_the_packages_it_is_given() {
+    let dir = workspace();
+    let root = dir.path();
+    // Nothing that leaves this out may fail on it.
+    package(
+        root,
+        "broken",
+        json!({}),
+        &[("+.rs", "compile_error!(\"broken\");\n")],
+    );
+    let example = root.join("packages/org/example");
+    // The package of the folder, from any folder in it.
+    let shown = view(&example.join("app/__tests__"), &["check"]);
+    assert!(
+        shown.contains("cargo check for @-/org.example.app, with 4 packages that it needs"),
+        "{shown}"
+    );
+    // By name, by path and by the end of its path.
+    for name in [
+        "@-/org.example.frame.tick",
+        "packages/org/example/frame/tick",
+        "tick",
+        "frame/tick/step.rs",
+    ] {
+        let folder = if name.ends_with("rs") { &example } else { root };
+        let shown = view(folder, &["check", name]);
+        assert!(
+            shown.contains("for @-/org.example.frame.tick, with 3 packages"),
+            "{name} {shown}"
+        );
+    }
+    let shown = view(root, &["check", "util", "testing"]);
+    assert!(
+        shown.contains("for 2 packages, with 0 packages that one of them needs"),
+        "{shown}"
+    );
+    // Only its own tests run.
+    let shown = view(&example.join("frame/tick"), &["test"]);
+    assert!(shown.contains("steps ... ok"), "{shown}");
+    assert!(!shown.contains("runs ... ok"), "{shown}");
+    let shown = view(root, &["test", "app"]);
+    assert!(shown.contains("runs ... ok"), "{shown}");
+    assert!(!shown.contains("steps ... ok"), "{shown}");
+    // What Cargo and the tests get after that is the caller's.
+    let shown = view(root, &["test", "app", "--", "--lib", "--", "steps"]);
+    assert!(shown.contains("steps ... ok"), "{shown}");
+
+    let refuse = |args: &[&str], reason: &str| {
+        let (status, _, stderr) = flatcap(root, &[&["cargo"], args].concat());
+        assert_ne!(status, 0);
+        assert!(stderr.contains(reason), "{reason}\n---\n{stderr}");
+    };
+    refuse(&["check", "nowhere"], "no Rust package is called nowhere");
+    refuse(&["check", "--all"], "broken");
+    refuse(&["check", "broken"], "broken");
+    fs::remove_dir_all(example.join("broken")).unwrap();
+    let shown = view(root, &["test", "--all"]);
+    assert!(
+        shown.contains("steps ... ok") && shown.contains("runs ... ok"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn cargo_runs_for_the_packages_that_changed() {
+    let dir = workspace();
+    let root = dir.path();
+    package(
+        root,
+        "broken",
+        json!({}),
+        &[("+.rs", "compile_error!(\"broken\");\n")],
+    );
+    write(
+        root,
+        ".gitignore",
+        "/target\n/packages/Cargo.toml\n-*.rs\nCargo.lock\n",
+    );
+    let git = |args: &[&str]| {
+        let set = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let output = Command::new("git")
+            .args(set)
+            .args(args)
+            .current_dir(root)
+            .output();
+        assert!(output.unwrap().status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one", "--no-gpg-sign"]);
+    assert!(view(root, &["check", "--changed"]).contains("no Rust package has changed"));
+
+    write(
+        root,
+        "packages/org/example/util/+.rs",
+        "pub fn double(n: u32) -> u32 {\n    n + n\n}\n",
+    );
+    package(root, "new", json!({}), &[("+.rs", "")]);
+    let shown = view(root, &["check", "--changed"]);
+    assert!(
+        shown.contains("cargo check for 2 packages, with 0 packages"),
+        "{shown}"
+    );
+    git(&["add", "."]);
+    git(&["commit", "-qm", "two", "--no-gpg-sign"]);
+    assert!(view(root, &["check", "--changed"]).contains("no Rust package has changed"));
+    let shown = view(root, &["check", "--changed=HEAD~1"]);
+    assert!(shown.contains("cargo check for 2 packages"), "{shown}");
+}
+
+#[test]
+fn a_view_builds_libraries_as_the_whole_does() {
+    let dir = root();
+    let root = dir.path();
+    // Two packages want different features of one library.
+    write(
+        root,
+        "libs/tool/Cargo.toml",
+        "[package]\nname = \"tool\"\nedition = \"2024\"\n[features]\nx = []\ny = []\n[lints]\n",
+    );
+    write(
+        root,
+        "libs/tool/src/lib.rs",
+        "pub const BOTH: bool = cfg!(feature = \"x\") && cfg!(feature = \"y\");\n",
+    );
+    let manifest =
+        read(root, "Cargo.toml") + "\n[workspace.dependencies]\ntool = { path = \"libs/tool\" }\n";
+    write(root, "Cargo.toml", &manifest);
+    let with = |feature: &str| json!({ "dependencies": { "tool": { "workspace": true, "features": [feature] } } });
+    package(
+        root,
+        "a",
+        with("x"),
+        &[("+.rs", "const _: () = assert!(tool::BOTH);\n")],
+    );
+    package(
+        root,
+        "b",
+        with("y"),
+        &[("+.rs", "const _: () = assert!(tool::BOTH);\n")],
+    );
+    generate(root);
+    cargo(root, &["check"]);
+    let shown = view(root, &["check", "a"]);
+    assert!(
+        shown.contains("Checking demo") && !shown.contains("Checking tool"),
+        "{shown}"
     );
 }
 
@@ -1243,7 +1531,7 @@ fn it_finds_the_package() {
     let text = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("text.txt");
     assert_eq!(std::fs::read_to_string(text).unwrap(), TEXT);
     assert_eq!(std::fs::read_to_string(format!("{HERE}/text.txt")).unwrap(), TEXT);
-    assert!(NAME.starts_with("org-example-") && VERSION == "0.0.0");
+    assert!(NAME == "demo" && VERSION == "0.0.0");
 }
 "#;
     let script = "pub fn main() {\n    let _ = std::env::var_os(\"CARGO_MANIFEST_DIR\");\n    include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/text.txt\"));\n}\n";
@@ -1283,14 +1571,15 @@ fn it_finds_the_package() {
         );
         found.into_iter().map(|(_, at)| at).collect::<Vec<_>>()
     };
-    // a is a crate alone, so its name is its own.
     let expected = [
         "a/__tests__/support.rs:1",
         "a/__tests__/support.rs:2",
+        "a/__tests__/support.rs:3",
         "a/__tests__/support.rs:7",
         "a/build.rs:3",
         "a/code.rs:1",
         "a/code.rs:2",
+        "a/code.rs:3",
         "a/code.rs:7",
         "b/+.rs:2",
         "b/+.rs:3",
@@ -1306,22 +1595,23 @@ fn it_finds_the_package() {
 
     fix(root);
     generate(root);
-    assert_eq!(reported(), ["b/+.rs:4", "b/c/+.rs:3", "b/template.rs:3"]);
+    let names = ["a/__tests__/support.rs:3", "a/code.rs:3", "b/+.rs:4"];
+    assert_eq!(
+        reported(),
+        [&names[..], &["b/c/+.rs:3", "b/template.rs:3"]].concat()
+    );
     let read =
         |path: &str| fs::read_to_string(root.join("packages/org/example").join(path)).unwrap();
     let fixed = code
         .replacen(
             r#"env!("CARGO_MANIFEST_DIR")"#,
-            r#"concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/org/example/b/c")"#,
+            r#"concat!(env!("CARGO_MANIFEST_DIR"), "/org/example/b/c")"#,
             1,
         )
-        .replace(
-            "\"/text.txt\"",
-            "\"/../../packages/org/example/b/c/text.txt\"",
-        )
+        .replace("\"/text.txt\"", "\"/org/example/b/c/text.txt\"")
         .replace(
             r#"Path::new(env!("CARGO_MANIFEST_DIR"))"#,
-            r#"Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/org/example/b/c"))"#,
+            r#"Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/org/example/b/c"))"#,
         );
     assert_eq!(read("b/c/+.rs"), fixed);
     // The macro is there only to be left alone.
@@ -1338,17 +1628,15 @@ fn it_finds_the_package() {
     assert_eq!(
         reported(),
         [
-            "b/+.rs:4",
-            "b/d/+.rs:1",
-            "b/d/+.rs:2",
-            "b/d/+.rs:3",
-            "b/d/+.rs:7"
+            &names[..],
+            &["b/d/+.rs:1", "b/d/+.rs:2", "b/d/+.rs:3", "b/d/+.rs:7"]
         ]
+        .concat()
     );
 }
 
 #[test]
-fn nothing_changes_without_crates_dir() {
+fn nothing_changes_without_the_setting() {
     let dir = workspace();
     let root = dir.path();
     write(
@@ -1358,11 +1646,11 @@ fn nothing_changes_without_crates_dir() {
     );
     let (status, _, stderr) = flatcap(root, &["generate"]);
     assert_eq!(status, 2);
-    assert!(stderr.contains("set cratesDir"), "{stderr}");
+    assert!(stderr.contains("set crate"), "{stderr}");
     assert_eq!(findings(root), []);
 }
 
-/// Code as it is before a workspace uses `cratesDir`, when every package is a crate.
+/// Code as it is before a workspace sets `crate`, when every package is a crate.
 fn unmigrated() -> tempfile::TempDir {
     let dir = root();
     let root = dir.path();
@@ -1541,7 +1829,7 @@ fn fix_rewrites_what_counts_on_the_crate_and_changes_nothing_else() {
     let (_, left, told) = fix(root);
     assert!(told.contains("flatcap: made "), "{told}");
     generate(root);
-    assert_eq!(crates(root), ["org-example-a-layer1"], "{left}");
+    assert!(root.join("packages/-lib.rs").exists(), "{left}");
     cargo(root, &["test", "--workspace"]);
 
     let read = |file: &str| fs::read_to_string(before.join(file)).unwrap();
@@ -1682,9 +1970,16 @@ fn fix_leaves_code_whose_module_is_not_certain() {
     fix(root);
     let read =
         |file: &str| fs::read_to_string(root.join("packages/org/example/a").join(file)).unwrap();
-    for file in ["twice.rs", "nowhere.rs", "tested.rs"] {
+    for file in ["twice.rs", "nowhere.rs"] {
         assert_eq!(read(file), code, "{file}");
     }
+    // Only the test of b compiles this one.
+    let tested = read("tested.rs");
+    assert!(tested.starts_with("use super::here;\n"), "{tested}");
+    assert!(
+        tested.contains("    demo::org_example_a_base::one();"),
+        "{tested}"
+    );
     assert_eq!(read("shown.rs"), shown);
     assert_eq!(read("generated/table.rs"), made);
     let sure = read("sure.rs");
@@ -1701,7 +1996,7 @@ fn fix_leaves_code_whose_module_is_not_certain() {
         "a/generated/table.rs:2".to_string(),
     );
     assert!(reported.contains(&table), "{reported:?}");
-    for file in ["twice.rs", "nowhere.rs", "tested.rs"] {
+    for file in ["twice.rs", "nowhere.rs"] {
         for line in [1, 4] {
             let at = format!("a/{file}:{line}");
             assert!(

@@ -4,6 +4,7 @@
 //! Everything after that runs in parallel over what the walk found: the source files, the packages, the
 //! repository's layout and the Rust crates.
 
+pub mod condition;
 pub mod crates;
 pub mod directives;
 pub mod disk;
@@ -15,6 +16,7 @@ pub mod json;
 pub mod layout;
 pub mod manifest;
 pub mod modules;
+mod outside;
 pub mod paths;
 pub mod resolve;
 mod resolve_cargo;
@@ -24,6 +26,7 @@ mod resolve_scan;
 pub mod rules;
 pub mod rust;
 pub mod settings;
+pub mod switches;
 mod tracked;
 pub mod workspace;
 
@@ -480,7 +483,7 @@ fn check_packages(
     let manifests = request.rules.has("package-manifest");
     let cycles = whole && request.rules.has(graph::CYCLES);
     let public = whole && request.rules.has(graph::PUBLIC);
-    let generated = root.settings.crates_dir.is_some()
+    let generated = root.settings.shared_crate.is_some()
         && (whole || !walked.is_empty())
         && request.rules.any(&modules::RULES);
     // The packages that own a checked file, and those in the directories to check.

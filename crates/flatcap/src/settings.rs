@@ -18,8 +18,17 @@ pub struct Settings {
     pub allow_unpackaged_paths: Option<Vec<String>>,
     pub allow_dependency_cycles: Vec<String>,
     pub public_packages: Vec<String>,
-    pub crates_dir: Option<String>,
-    pub separate_crates: Vec<String>,
+    #[serde(rename = "crate")]
+    pub shared_crate: Option<SharedCrate>,
+}
+
+/// The one crate that flatcap generates for every Rust package.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct SharedCrate {
+    pub name: String,
+    /// Attributes of the whole crate, without the `#![…]`, such as `recursion_limit = "512"`.
+    #[serde(default)]
+    pub attributes: Vec<String>,
 }
 
 /// The configuration: the `flatcap` field of the root package.json, or `--settings`.
