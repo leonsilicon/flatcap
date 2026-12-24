@@ -7,7 +7,8 @@ use syn::punctuated::Punctuated;
 use syn::{Expr, ExprLit, Lit, Meta, Token};
 
 /// What rustc says about a platform: names such as `unix`, and pairs such as `target_os = "macos"`.
-pub type Platform = BTreeSet<(String, Option<String>)>;
+pub type Platform = BTreeSet<Name>;
+type Name = (String, Option<String>);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Condition {
@@ -234,7 +235,7 @@ impl fmt::Display for Condition {
 }
 
 /// Whether platforms.txt decides what a name in a condition is.
-fn is_known(name: &(String, Option<String>)) -> bool {
+fn is_known(name: &Name) -> bool {
     matches!(name, (name, None) if name == "unix" || name == "windows")
         || PLATFORMS.iter().any(|platform| platform.contains(name))
 }
@@ -245,8 +246,7 @@ fn somewhere(conditions: &[&Condition], test: impl Fn(&Platform) -> bool) -> boo
     let mut names = Platform::new();
     conditions.iter().for_each(|c| c.names(&mut names));
     // A key with one value is one choice among its values and the platform's own. The rest are each there or not.
-    let mut choices: BTreeMap<(String, Option<String>), Vec<(String, Option<String>)>> =
-        BTreeMap::new();
+    let mut choices: BTreeMap<Name, Vec<Name>> = BTreeMap::new();
     for name in names.into_iter().filter(|name| !is_known(name)) {
         let group = match SINGLE.contains(&name.0.as_str()) {
             true => (name.0.clone(), None),

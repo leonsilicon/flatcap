@@ -184,7 +184,7 @@ pub fn check(
         .map(|(index, package)| (package.lib_name.as_str(), index))
         .collect();
     let mut files: HashMap<PathBuf, Outside> = HashMap::new();
-    let targets: Vec<(usize, Role, Vec<(PathBuf, usize)>, bool)> = plan
+    let targets: Vec<(usize, Role, _, bool)> = plan
         .packages
         .par_iter()
         .enumerate()

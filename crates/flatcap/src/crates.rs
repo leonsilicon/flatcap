@@ -193,9 +193,7 @@ impl RustPackage {
         dep.optional()
             && dep.table != Table::Dev
             && !self.has_feature(key)
-            && !self
-                .features()
-                .any(|(_, list)| list.iter().any(|item| named(item)))
+            && !self.features().any(|(_, list)| list.iter().any(&named))
     }
 
     /// The entry files of its build script, binaries, tests, benches and examples.
