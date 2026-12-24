@@ -50,8 +50,9 @@ jobs:
       matrix:
         include:
           - package: darwin-arm64
-            os: macos-15
+            os: ubuntu-24.04
             target: aarch64-apple-darwin
+            cross: true
           - package: linux-x64-gnu
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -71,9 +72,28 @@ jobs:
             ~/.cargo/registry
             target
           key: flatcap-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
-      - run: cargo test --locked --release -p flatcap
-      - run: cargo build --locked --release -p flatcap --target ${{ matrix.target }}
+      # Zig brings what linking a macOS program needs. This runner cannot start that program, so only the Linux
+      # job runs the tests.
+      - name: Build on Linux for macOS
+        if: matrix.cross
+        run: |
+          set -euo pipefail
+          curl -fsSLo "$RUNNER_TEMP/zig.tar.xz" https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components 1
+          export PATH="$RUNNER_TEMP/zig:$PATH"
+          cargo install --locked cargo-zigbuild --version 0.25.1
+          cargo zigbuild --locked --release -p flatcap --target ${{ matrix.target }}
+        env:
+          # The oldest macOS that Rust supports, as when it links on a Mac.
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+      - if: ${{ !matrix.cross }}
+        run: cargo test --locked --release -p flatcap
+      - if: ${{ !matrix.cross }}
+        run: cargo build --locked --release -p flatcap --target ${{ matrix.target }}
       - name: Rule suite
+        if: ${{ !matrix.cross }}
         run: node --test tests/check.test.js
         env:
           FLATCAP_BINARY: ${{ github.workspace }}/target/${{ matrix.target }}/release/flatcap
