@@ -1,0 +1,17 @@
+[package]
+name = "cargo-knife"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+description = "Cuts one large generated crate into slices, so that compiling it takes less memory"
+readme = "README.md"
+keywords = ["cargo", "codegen", "memory", "monorepo"]
+categories = ["development-tools::build-utils"]
+license = "MIT"
+repository = "https://github.com/leonsilicon/flatcap"
+
+[dependencies]
+toml = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3"

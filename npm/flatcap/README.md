@@ -223,6 +223,7 @@ one package wants its default features, all have them; other features are on onl
 | `-build.rs`                   | Runs each package's `build.rs`, if any has one.                                     |
 | `-packages.rs` in a package   | The `use` lines for the packages it lists.                                          |
 | `-apps/`                      | What crates outside `packagesDir` depend on.                                        |
+| `-slices/`, `-lib-1.rs`, `-build-1.rs` | Parts of the crate, with [`slices`](#slices) set.                       |
 
 Tools that work with one package at a time find them in the crate's `[package.metadata.flatcap]`, which `cargo metadata`
 prints: for each module, its package's `name`, `path` and own `metadata`.
@@ -288,6 +289,35 @@ flatcap cargo check --all
 It generates first. `test` runs only the tests of the packages you name, or those you give a part of the name of. What
 follows `--` goes to Cargo: `--test` takes the name that `package.json` gives a test, and paths are relative to your
 folder, which is also where `run` starts a program. With `--quiet`, flatcap prints nothing of its own.
+
+<a id="slices"></a>**Too little memory.** The compiler holds the whole crate in memory. Where that does not fit, such as on a small CI
+machine, `slices` cuts the crate into that many, which Cargo compiles one after the other with some overlap:
+
+```json
+{ "flatcap": { "crate": { "name": "demo", "slices": 8 } } }
+```
+
+For one computer only, set `FLATCAP_SLICES=8` in its environment, which counts before the setting. `FLATCAP_SLICES=1` keeps
+the crate whole.
+
+flatcap decides what goes where: the packages stay as they are, and apps name the same crate. It keeps packages that use
+each other's tests together, and makes the largest slice as small as it can. More slices take less memory. They also take
+away some optimizations, because the compiler makes most of them within one crate.
+
+Some things differ from the whole crate:
+
+- `Cargo.lock` lists the slices, so `--locked` works only with as many as it was written for.
+- Unit tests run in `packages/-slices/<number>`. `env!("CARGO_MANIFEST_DIR")` is still `packagesDir`. Use `flatcap cargo
+  test` or `cargo test --workspace`: `cargo test -p demo` leaves out the tests in slices.
+- A package that is there only for tests, `#[cfg(test)]`, is not there for a package in a later slice. Make it an ordinary
+  package that others list under `dev-dependencies`.
+- In a `build.rs`, `env!("CARGO_MANIFEST_DIR")` is refused. `std::env::var("CARGO_MANIFEST_DIR")` is the folder of the
+  package, whole or in slices.
+- A type that is `#[non_exhaustive]` is so for packages in later slices.
+- A binary or test of a package does not get what the package's `build.rs` sets with `rustc-env`. The library does.
+
+The rule `movable-rust-packages` reports what else would not compile across a cut, such as `pub(crate)`. The cutting itself is a crate of its
+own, [cargo-knife](https://github.com/leonsilicon/flatcap/tree/main/crates/cargo-knife).
 
 **Setup.** The root `Cargo.toml` is hand-written, and needs these lines:
 

@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The folder of the crates that apps use, in packagesDir.
 pub const APPS: &str = "-apps";
+/// The folder of the slices of the crate, in packagesDir.
+pub const SLICES: &str = "-slices";
 
 #[derive(Debug, Default)]
 pub struct Items {

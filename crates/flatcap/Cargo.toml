@@ -16,6 +16,7 @@ name = "flatcap"
 path = "src/main.rs"
 
 [dependencies]
+cargo-knife = { version = "0.1.0", path = "../cargo-knife" }
 clap = { version = "4", features = ["derive"] }
 dashmap = "6"
 globset = "0.4"

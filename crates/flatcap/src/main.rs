@@ -21,6 +21,9 @@ enum Format {
     Json,
 }
 
+/// The number of slices for this computer, in place of the one in package.json.
+const SLICES: &str = "FLATCAP_SLICES";
+
 /// Flatcap: the monorepo layout of reverse-DNS packages, checked natively.
 #[derive(Parser)]
 #[command(name = "flatcap", version)]
@@ -94,9 +97,20 @@ struct Args {
     fix: bool,
 }
 
+/// The configuration, with what the environment says about this computer.
+fn load_config(raw: Option<&str>, cwd: &Path) -> Result<Config, String> {
+    let mut config = read_config(raw, cwd)?;
+    if let (Some(settings), Ok(slices)) = (&mut config.settings.shared_crate, std::env::var(SLICES))
+    {
+        let number = slices.parse();
+        settings.slices = Some(number.map_err(|_| format!("{SLICES} is not a number: {slices}"))?);
+    }
+    Ok(config)
+}
+
 /// The configuration: `--settings` when given, else the `flatcap` field of `<cwd>/package.json`, else
 /// the defaults.
-fn load_config(raw: Option<&str>, cwd: &Path) -> Result<Config, String> {
+fn read_config(raw: Option<&str>, cwd: &Path) -> Result<Config, String> {
     let Some(raw) = raw else {
         let manifest = cwd.join("package.json");
         let Ok(text) = std::fs::read_to_string(&manifest) else {

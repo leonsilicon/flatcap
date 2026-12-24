@@ -10,9 +10,12 @@
 //! flatcap writes `Cargo.toml`, `-lib.rs`, and where packages have them `-tests.rs` and `-build.rs`, to
 //! packagesDir, a `-packages.rs` beside a package's entry file that names the packages it lists, and in `-apps`
 //! the crates that code outside packagesDir uses.
+//!
+//! With `slices` set, cargo-knife cuts that crate into several, for a computer with too little memory to compile it
+//! whole. The packages do not notice.
 
 use crate::condition::{Condition, Platform};
-use crate::disk::{Disk, PackageInfo};
+use crate::disk::{Disk, Kind, PackageInfo};
 use crate::fix::Fix;
 use crate::graph::{cyclic_groups, shortest_cycle};
 use crate::paths::*;
@@ -20,8 +23,9 @@ use crate::rust::{
     expected_crate_name, normalize_crate_lib_name, packages_below, protected_parent, rust_entry,
 };
 use crate::settings::Settings;
-use crate::switches::{Active, AppCrates, Switch, Switches, APPS};
+use crate::switches::{Active, AppCrates, Switch, Switches, APPS, SLICES};
 use crate::workspace::{Root, Roots};
+use cargo_knife::{Crate, Module};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -262,6 +266,8 @@ pub struct Plan {
     switches: Switches,
     pub problems: Vec<Problem>,
     pub files: BTreeMap<PathBuf, String>,
+    /// The crates that the crate is cut into, by name, with their packages. The last is the crate itself.
+    pub slices: Vec<(String, Vec<usize>)>,
     /// Generated files on disk that no package asks for any more.
     pub leftovers: Vec<PathBuf>,
 }
@@ -417,6 +423,17 @@ impl Plan {
             .collect()
     }
 
+    /// The names of the crates that have the tests of some packages: the slices that these are in, and the crate itself.
+    pub fn crates_of(&self, packages: impl Fn(usize) -> bool) -> Vec<&str> {
+        let slices = self.slices.iter();
+        slices
+            .filter(|(name, inside)| {
+                *name == self.crate_name || inside.iter().any(|at| packages(*at))
+            })
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
     /// The files whose content on disk is not what the packages ask for.
     pub fn stale(&self) -> Vec<&Path> {
         self.files
@@ -436,9 +453,12 @@ impl Plan {
         for path in &stale {
             let Some(text) = self.files.get(path) else {
                 std::fs::remove_file(path)?;
-                // A folder in -apps that has nothing else goes too.
+                // A folder in -apps or -slices that has nothing else goes too.
                 let dir = path.parent().unwrap_or(path);
-                if dir.starts_with(self.folder.join(APPS)) {
+                if [APPS, SLICES]
+                    .iter()
+                    .any(|folder| dir.starts_with(self.folder.join(folder)))
+                {
                     let _ = std::fs::remove_dir(dir);
                 }
                 continue;
@@ -493,11 +513,11 @@ pub fn plan(root: &Root, infos: &[Arc<PackageInfo>]) -> Option<Plan> {
     planner.join_conditions();
     planner.read_features();
     if planner.acyclic() {
-        planner.write_manifest();
+        let slices = settings.slices.unwrap_or(1);
+        planner.check_build_scripts(slices > 1);
+        planner.write_crate(slices);
         planner.write_app_crates();
-        planner.write_library();
         planner.write_tests();
-        planner.write_build_script();
         planner.write_wiring();
         planner.find_leftovers(infos);
     }
@@ -1225,7 +1245,108 @@ impl Planner<'_> {
         out
     }
 
-    fn write_manifest(&mut self) {
+    /// Writes the crate, whole or in slices.
+    fn write_crate(&mut self, slices: usize) {
+        let manifest = self.manifest();
+        let packages = &self.plan.packages;
+        // A package without a library has only programs, which stay with the crate itself.
+        let (inside, apart): (Vec<usize>, Vec<usize>) =
+            (0..packages.len()).partition(|index| packages[*index].entry.is_some());
+        if slices < 2 || inside.len() < 2 {
+            let all: Vec<usize> = (0..packages.len()).collect();
+            let script = self.build_script(&all, None);
+            let modules = inside.iter().filter_map(|index| self.module(*index));
+            let library =
+                self.opening() + &modules.map(|code| format!("\n{code}")).collect::<String>();
+            self.plan.slices = vec![(self.plan.crate_name.clone(), all)];
+            self.write(self.plan.folder.join("Cargo.toml"), manifest);
+            self.write(self.plan.folder.join(LIBRARY_FILE), library);
+            if let Some(script) = script {
+                self.write(self.plan.folder.join(BUILD_FILE), script);
+            }
+            return;
+        }
+        let modules: Vec<Module> = inside
+            .iter()
+            .map(|index| {
+                let deps = packages[*index].deps.iter();
+                let used = deps.filter(|dep| dep.table != Table::Build);
+                Module {
+                    code: self.module(*index).unwrap_or_default(),
+                    size: self.size(&packages[*index].info.dir),
+                    // Tests too: they are compiled with the package.
+                    uses: used
+                        .filter_map(|dep| inside.binary_search(&dep.package()?).ok())
+                        .collect(),
+                }
+            })
+            .collect();
+        let packages_of = |modules: &[usize], whole: bool| -> Vec<usize> {
+            let modules = modules.iter().map(|module| inside[*module]);
+            let apart = apart.iter().copied().filter(|_| whole);
+            modules.chain(apart).collect()
+        };
+        let manifest = manifest.parse::<toml::Table>();
+        let cut = manifest.map_err(|error| error.to_string());
+        let cut = cut.and_then(|manifest| {
+            cargo_knife::slice(
+                &Crate {
+                    manifest: &manifest,
+                    notice: &format!("{NOTICE}. Do not edit."),
+                    attributes: self.attributes,
+                    modules: &modules,
+                    build_script: &|modules, crate_folder| {
+                        let packages = packages_of(modules, crate_folder.is_none());
+                        self.build_script(&packages, crate_folder)
+                    },
+                    folder: SLICES,
+                },
+                slices,
+            )
+        });
+        let cut = match cut {
+            Ok(cut) => cut,
+            Err(message) => {
+                let dir = self.root.dir.clone();
+                return self.problem(&dir, message);
+            }
+        };
+        for slice in cut {
+            let whole = slice.name == self.plan.crate_name;
+            let packages = packages_of(&slice.modules, whole);
+            self.plan.slices.push((slice.name, packages));
+            for (file, text) in slice.files {
+                self.write(self.plan.folder.join(file), text);
+            }
+        }
+    }
+
+    /// The bytes of a package's Rust files, without those of its tests. Its wiring does not count: it is not there yet
+    /// when flatcap first cuts the crate, and the next time has to give the same slices.
+    fn size(&self, dir: &Path) -> u64 {
+        let disk = self.root.disk;
+        let listing = disk.list(dir);
+        let sizes = listing.iter().map(|entry| {
+            let path = dir.join(&*entry.name);
+            match entry.kind {
+                Kind::File if entry.name.ends_with(".rs") && *entry.name != *WIRING_FILE => {
+                    std::fs::metadata(path).map_or(0, |file| file.len())
+                }
+                Kind::Dir
+                    if !entry.ignored
+                        && !matches!(&*entry.name, "node_modules" | "__tests__")
+                        && !disk.has(&path, "package.json")
+                        && !disk.has(&path, "Cargo.toml") =>
+                {
+                    self.size(&path)
+                }
+                _ => 0,
+            }
+        });
+        sizes.sum()
+    }
+
+    fn manifest(&mut self) -> String {
         let packages = &self.plan.packages;
         let mut out = format!(
             "# {NOTICE} from the package.json of {} packages. Do not edit.\n",
@@ -1310,7 +1431,7 @@ impl Planner<'_> {
             let lints = lints.as_object().cloned().unwrap_or_default();
             section(&mut out, &format!("[lints.{}]", toml_key(&tool)), &lints);
         }
-        self.write(self.plan.folder.join("Cargo.toml"), out);
+        out
     }
 
     /// The lints of the workspace, and one more setting: to compile some packages, Cargo turns on the libraries of all
@@ -1507,29 +1628,24 @@ impl Planner<'_> {
         )
     }
 
-    fn write_library(&mut self) {
-        let mut out = self.opening();
-        for package in &self.plan.packages {
-            let Some(entry) = &package.entry else {
-                continue;
-            };
-            let (name, entry) = (&package.module, self.path_of(entry));
-            // A blank line between items keeps rustfmt from reordering them.
-            out.push_str(&format!(
-                "\n#[cfg(feature = \"{name}\")]\n#[path = \"{entry}\"]\npub mod {name};\n"
-            ));
-            // Where its #![cfg] is not met there is no module at all, but others may name it.
-            let condition = match package.cfg.as_slice() {
-                [] => continue,
-                [only] => format!("not({only})"),
-                many => format!("not(all({}))", many.join(", ")),
-            };
-            out.push_str(&format!(
-                "\n#[cfg(feature = \"{name}\")]\n{}\npub mod {name} {{}}\n",
-                cfg(&condition)
-            ));
-        }
-        self.write(self.plan.folder.join(LIBRARY_FILE), out);
+    /// The module of a package in the crate, if it has a library.
+    fn module(&self, index: usize) -> Option<String> {
+        let package = &self.plan.packages[index];
+        let (name, entry) = (&package.module, self.path_of(package.entry.as_ref()?));
+        let mut out =
+            format!("#[cfg(feature = \"{name}\")]\n#[path = \"{entry}\"]\npub mod {name};\n");
+        // Where its #![cfg] is not met there is no module at all, but others may name it.
+        let condition = match package.cfg.as_slice() {
+            [] => return Some(out),
+            [only] => format!("not({only})"),
+            many => format!("not(all({}))", many.join(", ")),
+        };
+        // A blank line between items keeps rustfmt from reordering them.
+        out.push_str(&format!(
+            "\n#[cfg(feature = \"{name}\")]\n{}\npub mod {name} {{}}\n",
+            cfg(&condition)
+        ));
+        Some(out)
     }
 
     /// One test target for the integration tests of all packages, with a module for each package and in it one for
@@ -1565,22 +1681,24 @@ impl Planner<'_> {
         }
     }
 
-    /// Cargo runs one build script for a crate, in the folder of Cargo.toml. The generated one starts each
-    /// package's own again in the folder of that package.
-    fn write_build_script(&mut self) {
+    /// The build script for some packages, if one of them has any. Cargo runs one script for a crate, in the folder of
+    /// Cargo.toml. The generated one starts each package's own again in the folder of that package.
+    fn build_script(&self, inside: &[usize], crate_folder: Option<&str>) -> Option<String> {
         let packages = &self.plan.packages;
-        let mut modules = Vec::new();
+        let mut modules: Vec<String> = crate_folder.map(str::to_owned).into_iter().collect();
         for (index, users) in self.build_time() {
             let Some(entry) = &packages[index].entry else {
                 continue;
             };
             let users: Vec<String> = users
                 .iter()
+                .filter(|user| inside.contains(user))
                 .map(|user| format!("feature = \"{}\"", packages[*user].module))
                 .collect();
             modules.push(format!(
                 "{}\n#[path = \"{}\"]\nmod {};\n",
                 cfg(&match users.as_slice() {
+                    [] => continue,
                     [only] => only.clone(),
                     many => format!("any({})", many.join(", ")),
                 }),
@@ -1589,8 +1707,40 @@ impl Planner<'_> {
             ));
         }
         let mut scripts = Vec::new();
+        for (index, package) in packages.iter().enumerate() {
+            let Some(script) = package
+                .build_script
+                .as_ref()
+                .filter(|_| inside.contains(&index))
+            else {
+                continue;
+            };
+            let name = &package.module;
+            modules.push(format!(
+                "#[cfg(feature = \"{name}\")]\n#[path = \"{}\"]\nmod build_{name};\n",
+                self.path_of(script)
+            ));
+            scripts.push(format!(
+                "        #[cfg(feature = \"{name}\")]\n        (\"{}\", || build_{name}::main().report()),\n",
+                self.path_of(&package.info.dir)
+            ));
+        }
+        let start = match crate_folder {
+            Some(_) => "    let crate_folder = crate_folder();\n",
+            None => "    println!(\"cargo::rerun-if-changed=-build.rs\");\n    let crate_folder = std::env::var_os(\"CARGO_MANIFEST_DIR\").unwrap();\n",
+        };
+        (!scripts.is_empty()).then(|| {
+            BUILD_SCRIPT
+                .replace("{NOTICE}", NOTICE)
+                .replace("{MODULES}", &modules.join("\n"))
+                .replace("{SCRIPTS}", &scripts.concat())
+                .replace("{START}", start)
+        })
+    }
+
+    fn check_build_scripts(&mut self, sliced: bool) {
         let mut problems = Vec::new();
-        for package in packages {
+        for package in &self.plan.packages {
             let Some(script) = &package.build_script else {
                 continue;
             };
@@ -1605,22 +1755,18 @@ impl Planner<'_> {
                     fix: Some(fix),
                 });
             }
-            let name = &package.module;
-            modules.push(format!(
-                "#[cfg(feature = \"{name}\")]\n#[path = \"{}\"]\nmod build_{name};\n",
-                self.path_of(script)
-            ));
-            scripts.push(format!(
-                "        #[cfg(feature = \"{name}\")]\n        (\"{}\", || build_{name}::main().report()),\n",
-                self.path_of(&package.info.dir)
-            ));
-        }
-        if !scripts.is_empty() {
-            let text = BUILD_SCRIPT
-                .replace("{NOTICE}", NOTICE)
-                .replace("{MODULES}", &modules.join("\n"))
-                .replace("{SCRIPTS}", &scripts.concat());
-            self.write(self.plan.folder.join(BUILD_FILE), text);
+            let text = std::fs::read_to_string(script).unwrap_or_default();
+            if sliced && text.contains(r#"env!("CARGO_MANIFEST_DIR")"#) {
+                let message = format!(
+                    "{}: with slices, env!(\"CARGO_MANIFEST_DIR\") in a build script is not packagesDir. Use std::env::var, which gives the folder of the package",
+                    file_name(script)
+                );
+                problems.push(Problem {
+                    dir: package.info.dir.clone(),
+                    message,
+                    fix: None,
+                });
+            }
         }
         self.plan.problems.extend(problems);
     }
@@ -1734,10 +1880,23 @@ impl Planner<'_> {
             .iter()
             .map(|file| self.plan.folder.join(file))
             .collect();
-        let apps = self.plan.folder.join(APPS);
-        candidates.push(apps.join(EMPTY_FILE));
-        let folders = std::fs::read_dir(&apps).into_iter().flatten().flatten();
-        candidates.extend(folders.map(|folder| folder.path().join("Cargo.toml")));
+        candidates.push(self.plan.folder.join(APPS).join(EMPTY_FILE));
+        for folder in [APPS, SLICES] {
+            let folders = std::fs::read_dir(self.plan.folder.join(folder));
+            let folders = folders.into_iter().flatten().flatten();
+            candidates.extend(folders.map(|folder| folder.path().join("Cargo.toml")));
+        }
+        // The files of a slice are beside the crate's, with its number: `-lib-1.rs`.
+        let files = std::fs::read_dir(&self.plan.folder)
+            .into_iter()
+            .flatten()
+            .flatten();
+        candidates.extend(files.map(|file| file.path()).filter(|path| {
+            let name = file_name(path);
+            ["-lib-", "-build-"]
+                .iter()
+                .any(|start| name.starts_with(start))
+        }));
         for info in infos {
             let entry = rust_entry(self.root, &info.dir);
             let inner = entry.and_then(|entry| Some(entry.parent()?.to_path_buf()));
@@ -2125,6 +2284,7 @@ const BUILD_SCRIPT: &str = r#"// {NOTICE} from package.json. Do not edit.
 use std::process::{Command, ExitCode, Stdio, Termination};
 
 {MODULES}
+#[allow(clippy::type_complexity, clippy::unit_arg)]
 fn main() -> ExitCode {
     // The folder of each package that has a build script, and that script.
     #[rustfmt::skip]
@@ -2133,9 +2293,7 @@ fn main() -> ExitCode {
     if let Ok(index) = std::env::var("FLATCAP_BUILD_SCRIPT") {
         return scripts[index.parse::<usize>().unwrap()].1();
     }
-    println!("cargo::rerun-if-changed=-build.rs");
-    let crate_folder = std::env::var_os("CARGO_MANIFEST_DIR").unwrap();
-    for (index, (folder, _)) in scripts.iter().enumerate() {
+{START}    for (index, (folder, _)) in scripts.iter().enumerate() {
         // Run the package's own build script in the folder of the package.
         let folder = std::path::Path::new(&crate_folder).join(folder);
         let output = Command::new(std::env::current_exe().unwrap())

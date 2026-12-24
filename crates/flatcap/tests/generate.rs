@@ -2346,3 +2346,202 @@ fn the_generated_code_is_as_rustfmt_writes_it() {
     let changes = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{changes}");
 }
+
+/// The generated files, but for what is in packages.
+fn generated(root: &Path) -> Vec<String> {
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => visit(&path, out),
+                false => out.push(path),
+            }
+        }
+    }
+    let mut files = Vec::new();
+    visit(&root.join("packages"), &mut files);
+    let files = files
+        .iter()
+        .map(|file| file.strip_prefix(root.join("packages")).unwrap());
+    let files = files.filter(|file| !file.starts_with("org"));
+    let mut files: Vec<String> = files.map(|file| file.display().to_string()).collect();
+    files.sort();
+    files
+}
+
+fn passed(shown: &str) -> Vec<&str> {
+    let lines = shown.lines();
+    let mut names: Vec<&str> = lines
+        .filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... ok"))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn slices_do_what_the_whole_crate_does() {
+    let dir = workspace();
+    let root = dir.path();
+    // It has a script, which wants the folder of its package, and tests that use what uses it.
+    let mut maker = json!({ "dev-dependencies": { "@-/org.example.frame": "workspace:*" } });
+    maker["build-dependencies"] = json!({ "@-/org.example.util": "workspace:*" });
+    let code = "pub const MADE: &str = env!(\"MADE\");\n\npub fn folder() -> &'static str {\n    concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/org/example/util/made\")\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn made() {\n        super::super::org_example_frame::Session::start();\n        assert_eq!(super::MADE, \"4\");\n        assert!(super::folder().ends_with(\"/packages/org/example/util/made\"));\n        assert!(module_path!().starts_with(\"demo::org_example_util_made::\"));\n    }\n}\n";
+    let script = "pub fn main() {\n    assert!(std::env::current_dir().unwrap().ends_with(\"util/made\"));\n    let made = super::org_example_util::double(2);\n    println!(\"cargo::rustc-env=MADE={made}\");\n}\n";
+    package(
+        root,
+        "util/made",
+        maker,
+        &[
+            (
+                "+.rs",
+                &format!("{WIRING}mod code;\npub use code::{{MADE, folder}};\n"),
+            ),
+            ("code.rs", code),
+            ("build.rs", script),
+        ],
+    );
+    let mut frame = uses(&["frame._menu", "util.made"]);
+    frame["features"] = json!({ "fast": [] });
+    let session = "use super::{org_example_frame__menu::Route, org_example_util_made::MADE};\n\npub struct Session(pub u32);\n\nimpl Session {\n    pub fn start() -> Self {\n        let _ = MADE;\n        Self(Route::Home as u32 + 1)\n    }\n}\n";
+    package(
+        root,
+        "frame",
+        frame,
+        &[
+            (
+                "+.rs",
+                &format!("{WIRING}mod session;\npub use session::Session;\n"),
+            ),
+            ("session.rs", session),
+        ],
+    );
+    let run = || {
+        generate(root);
+        assert_eq!(findings(root), []);
+        assert_eq!(flatcap(root, &["generate", "--check"]).0, 0);
+        let tests = cargo(root, &["test", "--workspace"]);
+        assert_eq!(passed(&view(root, &["test", "--all"])), passed(&tests));
+        // The tests of a package run from wherever it went.
+        let shown = view(root, &["test", "tick"]);
+        assert_eq!(
+            passed(&shown),
+            ["org_example_frame_tick::step::tests::steps"]
+        );
+        view(root, &["check", "util/made"]);
+        view(
+            root,
+            &[
+                "clippy",
+                "frame",
+                "--",
+                "--all-targets",
+                "--features",
+                "fast",
+            ],
+        );
+        passed(&tests)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let whole = run();
+    assert_eq!(whole.len(), 3, "{whole:?}");
+    let files = generated(root);
+
+    settings(root, ",\"slices\":3");
+    assert_eq!(run(), whole);
+    let more: Vec<String> = generated(root)
+        .into_iter()
+        .filter(|file| !files.contains(file))
+        .collect();
+    let expected = [
+        "-build-1.rs",
+        "-build-2.rs",
+        "-lib-1.rs",
+        "-lib-2.rs",
+        "-slices/1/Cargo.toml",
+        "-slices/2/Cargo.toml",
+    ];
+    assert_eq!(more, expected);
+    // util/made and frame use each other in tests.
+    let library = |file: &str| read(root, &format!("packages/{file}"));
+    let both = [
+        "pub mod org_example_util_made;",
+        "pub mod org_example_frame;",
+    ];
+    let together = ["-lib-1.rs", "-lib-2.rs", "-lib.rs"].map(library);
+    assert!(together
+        .iter()
+        .any(|text| both.iter().all(|line| text.contains(line))));
+    let formatted = Command::new("rustfmt")
+        .args(["--check", "--edition", "2024"])
+        .args(
+            more.iter()
+                .filter(|file| file.ends_with(".rs"))
+                .map(|file| root.join("packages").join(file)),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        formatted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&formatted.stdout)
+    );
+
+    settings(root, "");
+    generate(root);
+    assert_eq!(generated(root), files);
+    assert!(!root.join("packages/-slices/1").exists());
+}
+
+#[test]
+fn the_same_packages_give_the_same_slices() {
+    let dir = root();
+    let root = dir.path();
+    settings(root, ",\"slices\":2");
+    let filler = format!("// {}\n", "x".repeat(100));
+    for name in ["a", "b", "c"] {
+        package(root, name, json!({}), &[("+.rs", &filler)]);
+    }
+    // Its wiring, which flatcap writes, is longer than it is.
+    package(root, "d", uses(&["a", "b", "c"]), &[("+.rs", WIRING)]);
+    generate(root);
+    assert_eq!(flatcap(root, &["generate", "--check"]).0, 0);
+    let first = read(root, "packages/-lib-1.rs");
+    assert_eq!(first.matches("pub mod ").count(), 2, "{first}");
+}
+
+#[test]
+fn a_computer_can_have_its_own_number_of_slices() {
+    let dir = workspace();
+    let root = dir.path();
+    settings(root, ",\"slices\":2");
+    let generate = |slices: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_flatcap"));
+        command.args(["generate", "--cwd", root.to_str().unwrap()]);
+        let output = command.env("FLATCAP_SLICES", slices).output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let slices = || {
+        let folders = fs::read_dir(root.join("packages/-slices"));
+        folders.map_or(0, |folders| folders.count())
+    };
+    assert!(generate("3").0);
+    assert_eq!(slices(), 2);
+    assert!(generate("1").0);
+    assert_eq!(slices(), 0);
+    let (done, said) = generate("many");
+    assert!(
+        !done && said.contains("FLATCAP_SLICES is not a number: many"),
+        "{said}"
+    );
+    // The script is compiled for a slice, before that can say where the packages are.
+    let script = "pub fn main() {\n    let _ = env!(\"CARGO_MANIFEST_DIR\");\n}\n";
+    package(root, "util", json!({}), &[("build.rs", script)]);
+    let (done, said) = generate("2");
+    assert!(!done && said.contains("Use std::env::var"), "{said}");
+    assert!(generate("1").0);
+}

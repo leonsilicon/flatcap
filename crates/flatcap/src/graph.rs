@@ -126,56 +126,10 @@ fn cycles_through(
         .collect()
 }
 
-/// The groups of two or more nodes that all reach each other (Tarjan's algorithm, without recursion),
-/// each sorted.
+/// The groups of two or more nodes that all reach each other, each sorted.
 pub(crate) fn cyclic_groups(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    const UNSEEN: usize = usize::MAX;
-    let mut order = vec![UNSEEN; edges.len()];
-    let mut low = vec![0; edges.len()];
-    let mut open = vec![false; edges.len()];
-    let mut stack = Vec::new();
-    let mut next = 0;
-    let mut groups = Vec::new();
-    for start in 0..edges.len() {
-        if order[start] != UNSEEN {
-            continue;
-        }
-        let mut path = vec![(start, 0)];
-        while let Some((node, edge)) = path.last_mut() {
-            let node = *node;
-            if *edge == 0 {
-                order[node] = next;
-                low[node] = next;
-                next += 1;
-                stack.push(node);
-                open[node] = true;
-            }
-            if let Some(&target) = edges[node].get(*edge) {
-                *edge += 1;
-                if order[target] == UNSEEN {
-                    path.push((target, 0));
-                } else if open[target] {
-                    low[node] = low[node].min(order[target]);
-                }
-                continue;
-            }
-            path.pop();
-            if let Some((parent, _)) = path.last() {
-                low[*parent] = low[*parent].min(low[node]);
-            }
-            if low[node] == order[node] {
-                let from = stack.iter().rposition(|n| *n == node).unwrap();
-                let mut group = stack.split_off(from);
-                for member in &group {
-                    open[*member] = false;
-                }
-                if group.len() > 1 {
-                    group.sort_unstable();
-                    groups.push(group);
-                }
-            }
-        }
-    }
+    let mut groups = cargo_knife::groups(edges);
+    groups.retain(|group| group.len() > 1);
     groups.sort();
     groups
 }
