@@ -1176,21 +1176,24 @@ impl Planner<'_> {
             table.insert("build".into(), Value::String(BUILD_FILE.to_string()));
         }
         section(&mut out, "[package]", &table);
-        // Cargo leaves this to the tools that read it.
-        for package in packages {
+        // Cargo leaves this to the tools that read it: which module is which package, where, and with what metadata.
+        let listed = packages.iter().map(|package| {
+            let mut entry = Map::from_iter([
+                ("name".into(), Value::String(package.name().to_string())),
+                (
+                    "path".into(),
+                    Value::String(self.path_of(&package.info.dir)),
+                ),
+            ]);
             let own = package.cargo.get("package").and_then(|p| p.get("metadata"));
-            if let Some(metadata) = own {
-                let table = Map::from_iter([
-                    (
-                        "path".to_string(),
-                        Value::String(self.path_of(&package.info.dir)),
-                    ),
-                    ("metadata".to_string(), metadata.clone()),
-                ]);
-                let header = format!("[package.metadata.flatcap.{}]", package.module);
-                section(&mut out, &header, &table);
-            }
-        }
+            entry.extend(own.map(|metadata| ("metadata".to_string(), metadata.clone())));
+            (package.module.clone(), Value::Object(entry))
+        });
+        section(
+            &mut out,
+            "[package.metadata.flatcap]",
+            &Map::from_iter(listed),
+        );
         let path = |file: &str| Map::from_iter([("path".into(), Value::String(file.into()))]);
         section(&mut out, "[lib]", &path(LIBRARY_FILE));
         for key in ["bin", "test", "bench", "example"] {

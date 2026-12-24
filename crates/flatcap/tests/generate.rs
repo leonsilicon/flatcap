@@ -410,9 +410,9 @@ edition.workspace = true
 license.workspace = true
 build = "-build.rs"
 
-[package.metadata.flatcap.org_example_native]
-path = "org/example/native"
-metadata = { "docs.rs" = { all-features = true } }
+[package.metadata.flatcap]
+org_example_native = { name = "@-/org.example.native", path = "org/example/native", metadata = { "docs.rs" = { all-features = true } } }
+org_example_util = { name = "@-/org.example.util", path = "org/example/util" }
 
 [lib]
 path = "-lib.rs"

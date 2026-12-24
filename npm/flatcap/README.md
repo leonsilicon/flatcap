@@ -224,6 +224,9 @@ one package wants its default features, all have them; other features are on onl
 | `-packages.rs` in a package   | The `use` lines for the packages it lists.                                          |
 | `-apps/`                      | What crates outside `packagesDir` depend on.                                        |
 
+Tools that work with one package at a time find them in the crate's `[package.metadata.flatcap]`, which `cargo metadata`
+prints: for each module, its package's `name`, `path` and own `metadata`.
+
 **Naming packages.** Rust files name another package as `super::<its crate name>`, wherever it is. The entry file takes
 in the `use` lines behind that name:
 
