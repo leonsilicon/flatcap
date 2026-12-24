@@ -58,8 +58,7 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         .map_err(|error| format!("cannot write the generated files: {error}"))?;
 
     let tests = compiles_tests(&args.command, &args.args);
-    // Cargo compiles the slices of the crate with it, but runs tests only of those it is given.
-    let cargo = |crates: &[&str], args_of_view: &[String], rest: &[String]| {
+    let cargo = |args_of_view: &[String], rest: &[String]| {
         let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         // Relative paths in the arguments, and in those of a program that Cargo runs, are the caller's.
         if !inside(&root, &here) {
@@ -67,16 +66,12 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         }
         cargo.arg(&args.command);
         cargo.arg("--manifest-path").arg(root.join("Cargo.toml"));
-        cargo.args(crates.iter().flat_map(|name| ["--package", *name]));
+        cargo.args(["--package", &plan.crate_name]);
         cargo.args(args_of_view).args(rest);
         start(cargo)
     };
-    let crates = |packages: &dyn Fn(usize) -> bool| match tests {
-        true => plan.crates_of(packages),
-        false => vec![plan.crate_name.as_str()],
-    };
     if args.all {
-        return cargo(&crates(&|_| true), &[], &args.args);
+        return cargo(&[], &args.args);
     }
 
     let chosen = match &args.changed {
@@ -130,10 +125,9 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         "--features".to_string(),
         list,
     ];
-    let crates = crates(&|package| chosen.contains(&package));
     let mut result = ExitCode::SUCCESS;
     for run in runs(&plan, &chosen, args, &features, &platform) {
-        let code = cargo(&crates, &view, &run)?;
+        let code = cargo(&view, &run)?;
         if code != ExitCode::SUCCESS {
             if !args.args.iter().any(|arg| arg == "--no-fail-fast") {
                 return Ok(code);

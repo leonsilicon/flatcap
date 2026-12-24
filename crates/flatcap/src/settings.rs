@@ -29,9 +29,6 @@ pub struct SharedCrate {
     /// Attributes of the whole crate, without the `#![…]`, such as `recursion_limit = "512"`.
     #[serde(default)]
     pub attributes: Vec<String>,
-    /// Into how many crates to cut it, so that the compiler needs less memory at a time. Without it, it stays whole.
-    #[serde(default)]
-    pub slices: Option<usize>,
 }
 
 /// The configuration: the `flatcap` field of the root package.json, or `--settings`.

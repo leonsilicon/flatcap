@@ -3,15 +3,17 @@ name = "cargo-knife"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.94"
-description = "Cuts one large generated crate into slices, so that compiling it takes less memory"
+description = "Compiles one large generated crate in slices, so that it takes less memory: cargo knife build"
 readme = "README.md"
-keywords = ["cargo", "codegen", "memory", "monorepo"]
-categories = ["development-tools::build-utils"]
+keywords = ["cargo", "cargo-subcommand", "memory", "monorepo"]
+categories = ["development-tools::cargo-plugins"]
 license = "MIT"
 repository = "https://github.com/leonsilicon/flatcap"
 
 [dependencies]
-toml = { version = "1", features = ["preserve_order"] }
-
-[dev-dependencies]
+clap = { version = "4", features = ["derive"] }
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+serde_json = "1"
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing"] }
 tempfile = "3"
+toml = { version = "1", features = ["preserve_order"] }

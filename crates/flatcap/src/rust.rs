@@ -2,7 +2,7 @@
 
 use crate::disk::{Disk, Kind, PackageInfo};
 use crate::paths::*;
-use crate::switches::{APPS, SLICES};
+use crate::switches::APPS;
 use crate::workspace::{unmarked, Root};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -906,13 +906,10 @@ fn truthy_toml(value: &Value) -> bool {
     }
 }
 
-/// Whether `dir` has the crate that all packages are, a slice of it, or a crate through which apps use it.
+/// Whether `dir` is the crate that all packages are, or the one through which apps use it.
 fn is_shared_crate(root: &Root, dir: &Path) -> bool {
     root.settings.shared_crate.is_some()
-        && (dir == root.packages
-            || [APPS, SLICES]
-                .iter()
-                .any(|folder| dir.starts_with(root.packages.join(folder))))
+        && (dir == root.packages || dir == root.packages.join(APPS))
 }
 
 /// Cargo packages under packagesDir with no package.json beside them.

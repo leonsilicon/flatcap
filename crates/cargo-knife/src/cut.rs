@@ -1,6 +1,13 @@
 //! Which modules go into which slice.
 
-use crate::Module;
+/// A module of a crate's root file.
+#[derive(Debug, Clone, Default)]
+pub struct Module {
+    /// What it takes to compile it, in any unit, such as the bytes of its files.
+    pub size: u64,
+    /// The modules that its code and its tests name, by index.
+    pub uses: Vec<usize>,
+}
 
 /// Cuts modules into at most `most` parts, each of which uses only itself and the parts before it. The largest is as
 /// small as the order of the modules allows, because it is the one that decides how much memory a build takes.
@@ -95,4 +102,51 @@ pub fn groups<E: AsRef<[usize]>>(edges: &[E]) -> Vec<Vec<usize>> {
         }
     }
     groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn modules(sizes: &[u64], uses: &[&[usize]]) -> Vec<Module> {
+        let modules = sizes.iter().zip(uses);
+        let modules = modules.map(|(size, uses)| Module {
+            size: *size,
+            uses: uses.to_vec(),
+        });
+        modules.collect()
+    }
+
+    #[test]
+    fn a_part_uses_only_itself_and_the_parts_before_it() {
+        // The last module is used by all others.
+        let modules = modules(&[1, 1, 1, 1], &[&[3], &[0, 3], &[1], &[]]);
+        assert_eq!(cut(&modules, 4), [[3], [0], [1], [2]]);
+        assert_eq!(cut(&modules, 2), [[0, 3], [1, 2]]);
+    }
+
+    #[test]
+    fn the_largest_part_is_as_small_as_the_order_allows() {
+        let alone: &[usize] = &[];
+        let six = modules(&[5, 1, 1, 4, 3, 3], &[alone; 6]);
+        assert_eq!(cut(&six, 3), [vec![0, 1], vec![2, 3], vec![4, 5]]);
+        // One module is larger than all others together: more parts would not help.
+        let four = modules(&[1, 90, 1, 1], &[alone; 4]);
+        assert_eq!(cut(&four, 4), [vec![0], vec![1], vec![2, 3]]);
+    }
+
+    #[test]
+    fn modules_that_use_each_other_stay_together() {
+        let modules = modules(&[1, 1, 1, 1], &[&[1], &[2], &[0], &[2]]);
+        assert_eq!(cut(&modules, 9), [vec![0, 1, 2], vec![3]]);
+    }
+
+    #[test]
+    fn there_is_always_a_part() {
+        assert_eq!(cut(&[], 4), [[0; 0]]);
+        let two = modules(&[1, 2], &[&[], &[0]]);
+        assert_eq!(cut(&two, 1), [[0, 1]]);
+        assert_eq!(cut(&two, 0), [[0, 1]]);
+        assert_eq!(cut(&modules(&[0, 0], &[&[], &[0]]), 3), [[0, 1]]);
+    }
 }
