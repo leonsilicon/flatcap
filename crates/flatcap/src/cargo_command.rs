@@ -2,7 +2,7 @@
 
 use crate::{generated_plan, load_config};
 use flatcap::condition::{read_platform, Platform};
-use flatcap::crates::{Plan, ALL_LIBRARIES};
+use flatcap::crates::{Plan, TestPlace, ALL_LIBRARIES, SHARED_TESTS};
 use flatcap::paths::{file_name, inside, normalize, relative};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -58,17 +58,20 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         .map_err(|error| format!("cannot write the generated files: {error}"))?;
 
     let tests = compiles_tests(&args.command, &args.args);
-    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    // Relative paths in the arguments, and in those of a program that Cargo runs, are the caller's.
-    if !inside(&root, &here) {
-        cargo.current_dir(&root);
-    }
-    cargo.arg(&args.command);
-    cargo.arg("--manifest-path").arg(root.join("Cargo.toml"));
-    cargo.args(["--package", &plan.crate_name]);
+    let cargo = |args_of_view: &[String], rest: &[String]| {
+        let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        // Relative paths in the arguments, and in those of a program that Cargo runs, are the caller's.
+        if !inside(&root, &here) {
+            cargo.current_dir(&root);
+        }
+        cargo.arg(&args.command);
+        cargo.arg("--manifest-path").arg(root.join("Cargo.toml"));
+        cargo.args(["--package", &plan.crate_name]);
+        cargo.args(args_of_view).args(rest);
+        start(cargo)
+    };
     if args.all {
-        cargo.args(&args.args);
-        return start(cargo);
+        return cargo(&[], &args.args);
     }
 
     let chosen = match &args.changed {
@@ -116,13 +119,23 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
     if target.is_none() {
         features.insert(ALL_LIBRARIES.to_string());
     }
-    let features: Vec<String> = features.into_iter().collect();
-    cargo.args(["--no-default-features", "--features", &features.join(",")]);
-    cargo.args(&args.args);
-    if matches!(args.command.as_str(), "test" | "t") {
-        cargo.args(test_filters(&plan, &chosen, &args.args));
+    let list = features.iter().cloned().collect::<Vec<_>>().join(",");
+    let view = [
+        "--no-default-features".to_string(),
+        "--features".to_string(),
+        list,
+    ];
+    let mut result = ExitCode::SUCCESS;
+    for run in runs(&plan, &chosen, args, &features, &platform) {
+        let code = cargo(&view, &run)?;
+        if code != ExitCode::SUCCESS {
+            if !args.args.iter().any(|arg| arg == "--no-fail-fast") {
+                return Ok(code);
+            }
+            result = code;
+        }
     }
-    start(cargo)
+    Ok(result)
 }
 
 fn plural(count: usize, noun: &str) -> String {
@@ -252,20 +265,132 @@ fn names_a_test(args: &[String], with_value: &[&str]) -> bool {
     false
 }
 
-/// The arguments that have only the tests of the chosen packages run, unless the caller names tests.
-fn test_filters(plan: &Plan, chosen: &[usize], args: &[String]) -> Vec<String> {
-    let split = args.iter().position(|arg| arg == "--");
-    let (cargo, own) = args.split_at(split.unwrap_or(args.len()));
-    if names_a_test(cargo, CARGO_VALUES)
-        || names_a_test(own.get(1..).unwrap_or_default(), TEST_VALUES)
-    {
-        return Vec::new();
+/// Options of Cargo that select programs by their kind.
+const SELECT_KIND: &[&str] = &[
+    "--lib",
+    "--bins",
+    "--examples",
+    "--tests",
+    "--benches",
+    "--all-targets",
+    "--doc",
+];
+/// Those that select a program that only one package can have, by its name.
+const SELECT_ONE: &[&str] = &["--bin", "--example", "--bench"];
+
+/// What the caller gave Cargo, with each test found in the program that it is in.
+#[derive(Default)]
+struct Asked {
+    /// What the names of the tests start with that were chosen from the program that packages share.
+    shared: Vec<String>,
+    /// The options that select packages' own programs.
+    own: Vec<String>,
+    /// The other options that select programs.
+    kinds: Vec<String>,
+    rest: Vec<String>,
+}
+
+fn asked(plan: &Plan, chosen: &[usize], args: &[String]) -> Asked {
+    let mut asked = Asked::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (option, value) = match arg.split_once('=') {
+            Some((option, value)) => (option, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        if SELECT_KIND.contains(&option) {
+            asked.kinds.push(arg.clone());
+        } else if option != "--test" && !SELECT_ONE.contains(&option) {
+            asked.rest.push(arg.clone());
+        } else if let Some(name) = value.or_else(|| args.next().cloned()) {
+            let places = chosen.iter().filter(|_| option == "--test");
+            let places: Vec<TestPlace> = places
+                .filter_map(|at| plan.test_named(*at, &name))
+                .collect();
+            if places.is_empty() {
+                let list = match option == "--test" {
+                    true => &mut asked.kinds,
+                    false => &mut asked.own,
+                };
+                list.extend([option.to_string(), name]);
+            }
+            for place in places {
+                match place {
+                    TestPlace::Shared(tests) => asked.shared.push(tests),
+                    TestPlace::Own(program) => asked.own.extend([option.to_string(), program]),
+                }
+            }
+        } else {
+            // Cargo says which names there are.
+            asked.kinds.push(arg.clone());
+        }
     }
-    let start = split.is_none().then(|| "--".to_string());
-    let modules = chosen
-        .iter()
-        .map(|at| format!("{}::", plan.packages[*at].module));
-    start.into_iter().chain(modules).collect()
+    asked
+}
+
+/// The arguments of each Cargo command to run. Tests can take two: of the programs that packages share, only the tests
+/// with certain names run, and these do not start so in a program that a package has of its own.
+fn runs(
+    plan: &Plan,
+    chosen: &[usize],
+    args: &Args,
+    features: &BTreeSet<String>,
+    platform: &Platform,
+) -> Vec<Vec<String>> {
+    let split = args.args.iter().position(|arg| arg == "--");
+    let (cargo, after) = args.args.split_at(split.unwrap_or(args.args.len()));
+    let Asked {
+        shared,
+        mut own,
+        mut kinds,
+        rest,
+    } = asked(plan, chosen, cargo);
+    let mut filters = shared;
+    let everything = filters.is_empty() && own.is_empty();
+    let modules = everything || !kinds.is_empty();
+    let has = |kind: &str| kinds.iter().any(|arg| arg == kind);
+    let programs = match everything {
+        true if kinds.is_empty() || has("--tests") || has("--all-targets") => {
+            &["--bin", "--test"][..]
+        }
+        true if has("--bins") => &["--bin"],
+        _ => &[],
+    };
+    if !filters.is_empty() {
+        kinds.extend(["--test".to_string(), SHARED_TESTS.to_string()]);
+    }
+
+    let tests = matches!(args.command.as_str(), "test" | "t");
+    let named = names_a_test(cargo, CARGO_VALUES)
+        || names_a_test(after.get(1..).unwrap_or_default(), TEST_VALUES);
+    if !tests || named {
+        return vec![[&rest, &kinds, &own, after].concat()];
+    }
+
+    let mut runs = Vec::new();
+    if modules || !filters.is_empty() {
+        if modules {
+            let modules = chosen.iter().map(|at| &plan.packages[*at].module);
+            filters.extend(modules.map(|module| format!("{module}::")));
+        }
+        let start: &[String] = match split {
+            Some(_) => &[],
+            None => &["--".to_string()],
+        };
+        runs.push([&rest, &kinds, after, start, &filters].concat());
+    }
+    for at in chosen {
+        let found = plan.test_programs(*at, features, platform).into_iter();
+        own.extend(
+            found
+                .filter(|[kind, _]| programs.contains(&&**kind))
+                .flatten(),
+        );
+    }
+    if !own.is_empty() {
+        runs.push([&rest, &own, after].concat());
+    }
+    runs
 }
 
 /// The innermost Rust package that a path is in.

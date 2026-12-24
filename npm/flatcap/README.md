@@ -286,8 +286,8 @@ flatcap cargo check --all
 ```
 
 It generates first. `test` runs only the tests of the packages you name, or those you give a part of the name of. What
-follows `--` goes to Cargo, and the paths in it are relative to your folder, which is also where `run` starts a
-program. With `--quiet`, flatcap prints nothing of its own.
+follows `--` goes to Cargo: `--test` takes the name that `package.json` gives a test, and paths are relative to your
+folder, which is also where `run` starts a program. With `--quiet`, flatcap prints nothing of its own.
 
 **Setup.** The root `Cargo.toml` is hand-written, and needs these lines:
 

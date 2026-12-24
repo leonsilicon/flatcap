@@ -1437,6 +1437,100 @@ fn cargo_runs_for_the_packages_it_is_given() {
 }
 
 #[test]
+fn all_tests_of_a_package_run_wherever_they_are() {
+    let dir = root();
+    let root = dir.path();
+    let test = |name: &str| format!("#[test]\nfn {name}() {{}}\n");
+    let entry = |name: &str| format!("#[cfg(test)]\nmod tests {{\n    {}}}\n", test(name));
+    package(
+        root,
+        "used",
+        json!({
+            "bin": [{ "name": "used", "path": "_used.rs" }],
+            "test": [{ "name": "own", "path": "__tests__/own.rs", "test": true }],
+        }),
+        &[
+            ("+.rs", &entry("used_library")),
+            (
+                "_used.rs",
+                &format!("fn main() {{}}\n{}", test("used_program")),
+            ),
+            ("__tests__/own.rs", &test("used_own")),
+        ],
+    );
+    let mut cargo_field = uses(&["used"]);
+    cargo_field["features"] = json!({ "more": [] });
+    cargo_field["bin"] = json!([{ "name": "say", "path": "_say.rs" }]);
+    cargo_field["test"] = json!([
+        { "name": "first", "path": "__tests__/first.rs" },
+        { "name": "second", "path": "__tests__/second.rs" },
+        { "name": "own", "path": "__tests__/own.rs", "test": true },
+        { "name": "more", "path": "__tests__/more.rs", "required-features": ["more"] },
+    ]);
+    package(
+        root,
+        "a",
+        cargo_field,
+        &[
+            ("+.rs", &format!("{WIRING}{}", entry("library"))),
+            ("_say.rs", &format!("fn main() {{}}\n{}", test("program"))),
+            ("__tests__/first.rs", &test("shared_first")),
+            ("__tests__/second.rs", &test("shared_second")),
+            ("__tests__/own.rs", &test("its_own")),
+            ("__tests__/more.rs", &test("with_more")),
+        ],
+    );
+    let run = |args: &[&str]| {
+        let shown = view(root, &[&["test", "a"], args].concat());
+        let lines = shown
+            .lines()
+            .filter_map(|line| line.strip_suffix(" ... ok"));
+        let names = lines.map(|line| line.rsplit([':', ' ']).next().unwrap().to_string());
+        let mut names: Vec<String> = names.collect();
+        names.sort();
+        names
+    };
+    let usual = [
+        "its_own",
+        "library",
+        "program",
+        "shared_first",
+        "shared_second",
+    ];
+    assert_eq!(run(&[]), usual);
+    assert_eq!(run(&["--", "--tests", "-j", "2"]), usual);
+    let more = run(&["--", "--features", "more"]);
+    assert_eq!(more, [&usual[..], &["with_more"]].concat());
+    // A test goes by the name that package.json gives it, whichever program it is in.
+    assert_eq!(run(&["--", "--test", "first"]), ["shared_first"]);
+    assert_eq!(run(&["--", "--test=own"]), ["its_own"]);
+    let both = run(&[
+        "--",
+        "--test",
+        "own",
+        "--test",
+        "second",
+        "--",
+        "--test-threads",
+        "1",
+    ]);
+    assert_eq!(both, ["its_own", "shared_second"]);
+    assert_eq!(run(&["--", "--bin", "say"]), ["program"]);
+    assert_eq!(run(&["--", "--lib"]), ["library"]);
+    assert_eq!(
+        run(&["--", "--lib", "--test", "own"]),
+        ["its_own", "library"]
+    );
+    assert_eq!(run(&["--", "--test", "first", "nothing"]), [""; 0]);
+    let mut unknown = Command::new(env!("CARGO_BIN_EXE_flatcap"));
+    unknown.args(["cargo", "test", "a", "--", "--test", "third"]);
+    let output = unknown.current_dir(root).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(stderr.contains("no test target named `third`"), "{stderr}");
+}
+
+#[test]
 fn a_program_runs_in_the_folder_of_the_caller() {
     let dir = root();
     let root = dir.path();
