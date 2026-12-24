@@ -203,7 +203,8 @@ fn build_script(modules: &[usize], crate_folder: Option<&str>) -> Option<String>
 }
 
 fn cut_crate(root: &Path, most: usize) -> Vec<Slice> {
-    let manifest: Table = MANIFEST.parse().unwrap();
+    let always = root.join("always").display().to_string();
+    let manifest: Table = MANIFEST.replace("../always", &always).parse().unwrap();
     let modules = [
         module("a", 10, &[]),
         module("b", 10, &[0]),

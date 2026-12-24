@@ -13,6 +13,7 @@ mod cut;
 pub use cut::{cut, groups};
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use toml::{Table, Value};
 
 /// The name under which a slice, and at last the crate itself, depends on the slice before it.
@@ -153,7 +154,10 @@ impl Place<'_> {
 
     /// The path from this `Cargo.toml` to what the crate's calls `path`.
     fn reach(&self, path: &str) -> String {
-        "../".repeat(self.depth()) + path
+        match Path::new(path).is_absolute() {
+            true => path.to_string(),
+            false => "../".repeat(self.depth()) + path,
+        }
     }
 
     fn slice(&self, modules: Vec<usize>) -> Slice {
