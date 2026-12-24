@@ -289,6 +289,45 @@ fn every_package_is_a_module_of_one_crate() {
 }
 
 #[test]
+fn the_shared_crate_is_no_package_without_a_manifest() {
+    let dir = workspace();
+    let root = dir.path();
+    let manifest = read(root, "Cargo.toml");
+    write(
+        root,
+        "Cargo.toml",
+        &format!("{}\n[workspace.dependencies]\nshared = {{ package = \"shared-apps\", path = \"packages/-apps\" }}\n", manifest.replace("resolver", "exclude = [\"packages/org/example/lints\"]\nresolver")),
+    );
+    // The workspace is checked once a package keeps a Cargo.toml, here for a workspace of its own.
+    let lints = "packages/org/example/lints";
+    write(
+        root,
+        &format!("{lints}/package.json"),
+        "{ \"name\": \"@-/org.example.lints\", \"type\": \"module\" }",
+    );
+    write(
+        root,
+        &format!("{lints}/README.md"),
+        "# @-/org.example.lints\n",
+    );
+    write(root, &format!("{lints}/+.rs"), "");
+    write(
+        root,
+        &format!("{lints}/Cargo.toml"),
+        "[package]\nname = \"lints\"\n\n[lib]\npath = \"+.rs\"\n\n[workspace]\n",
+    );
+    generate(root);
+    let args = ["check", "--rule", "package-manifest", "--format", "json"];
+    let (_, found, stderr) = flatcap(root, &args);
+    let found: Vec<Value> = serde_json::from_str(&found).expect(&stderr);
+    let of_root: Vec<_> = found
+        .iter()
+        .filter(|f| !f["file"].as_str().unwrap().ends_with("package.json"))
+        .collect();
+    assert!(of_root.is_empty(), "{of_root:?}");
+}
+
+#[test]
 fn generated_files_that_git_ignores_are_kept_up_to_date() {
     let dir = workspace();
     let root = dir.path();

@@ -2,6 +2,7 @@
 
 use crate::disk::{Disk, Kind, PackageInfo};
 use crate::paths::*;
+use crate::switches::APPS;
 use crate::workspace::{unmarked, Root};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -905,6 +906,12 @@ fn truthy_toml(value: &Value) -> bool {
     }
 }
 
+/// Whether `dir` is the crate that all packages are, or the one through which apps use it.
+fn is_shared_crate(root: &Root, dir: &Path) -> bool {
+    root.settings.shared_crate.is_some()
+        && (dir == root.packages || dir == root.packages.join(APPS))
+}
+
 /// Cargo packages under packagesDir with no package.json beside them.
 fn stray_cargo_packages(root: &Root) -> Vec<String> {
     fn visit(root: &Root, dir: &Path, problems: &mut Vec<String>) {
@@ -915,6 +922,7 @@ fn stray_cargo_packages(root: &Root) -> Vec<String> {
             }
         }
         if listing.get("Cargo.toml").is_some()
+            && !is_shared_crate(root, dir)
             && !root.disk.has(dir, "package.json")
             && root
                 .disk
@@ -994,6 +1002,9 @@ fn rust_workspace_problems(
         }
     }
     for entry in &catalog.workspace_crates {
+        if is_shared_crate(root, &entry.package_dir) {
+            continue;
+        }
         if !is_rust_flatcap_package(root.disk, &entry.package_dir) {
             problems.push(format!(
                 "Cargo.toml: [workspace.dependencies].{} must point at a Rust Flatcap package ({})",
