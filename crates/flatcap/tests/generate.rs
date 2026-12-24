@@ -1590,6 +1590,30 @@ mod tests { use super::super::org_example_a::Shown; use super::Mine; }
 }
 
 #[test]
+fn a_module_named_like_an_outside_crate_is_not_that_crate() {
+    let dir = root();
+    let root = dir.path();
+    let listed = json!({ "dependencies": { "bytes": "1" } });
+    package(root, "a", listed, &[("+.rs", "")]);
+    let entry = "mod bytes;\nmod code;\nmod other;\n";
+    let uses = |import: &str| format!("{import}\npub fn n() -> usize {{ bytes::count() }}\n");
+    package(
+        root,
+        "b",
+        json!({}),
+        &[
+            ("+.rs", entry),
+            ("bytes.rs", "pub fn count() -> usize { 1 }\n"),
+            ("code.rs", &uses("use super::*;")),
+            ("other.rs", &uses("")),
+        ],
+    );
+    generate(root);
+    let expected = [("undeclaredCrate".to_string(), "b/other.rs:2".to_string())];
+    assert_eq!(findings(root), expected);
+}
+
+#[test]
 fn the_folder_of_the_manifest_is_never_the_package() {
     let dir = root();
     let root = dir.path();

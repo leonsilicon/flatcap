@@ -98,8 +98,16 @@ pub fn check(
         .filter_map(|(file, place)| Some((place.package?, file, place)))
         .filter(|(_, file, _)| wanted(file))
         .collect();
+    let mut modules: HashMap<usize, HashSet<String>> = HashMap::new();
+    for (file, place) in &places {
+        if let (Some(package), Some(name)) = (place.package, module_name(file)) {
+            modules.entry(package).or_default().insert(name);
+        }
+    }
     findings.par_extend(sources.par_iter().with_max_len(4).flat_map_iter(
-        |(index, file, place)| check_source(&plan, *index, file, place.known, place.depth),
+        |(index, file, place)| {
+            check_source(&plan, *index, file, place.known, place.depth, &modules)
+        },
     ));
     let from_crate = |path: &Path| format!("/{}", relative(&plan.folder, path));
     let every: Vec<(&PathBuf, &Place)> = places.iter().filter(|(file, _)| wanted(file)).collect();
@@ -444,7 +452,10 @@ struct Source<'a> {
     declared: HashSet<&'a str>,
     /// Outside crates that only other packages list.
     borrowed: HashSet<String>,
-    /// The names the file's `use` items bring in, with the paths they stand for.
+    /// The names of the modules this package has.
+    modules: Option<&'a HashSet<String>>,
+    /// The names the file's `use` items bring in, with the paths they stand for. `*` stands for what
+    /// `use super::*;` brings in.
     imports: HashMap<String, Vec<String>>,
     /// The names of the items the file declares.
     items: HashSet<String>,
@@ -480,6 +491,15 @@ fn env_variable(
     about.then(|| (variable, literal.span().byte_range()))
 }
 
+/// The name of the module in a file.
+fn module_name(file: &Path) -> Option<String> {
+    let of = |path: &Path| Some(path.file_stem()?.to_string_lossy().into_owned());
+    match of(file)?.as_str() {
+        "mod" => of(file.parent()?),
+        name => Some(name.to_string()),
+    }
+}
+
 /// The path from a module to its package, `depth` modules up.
 pub fn package_path(depth: usize) -> String {
     match depth {
@@ -495,6 +515,7 @@ fn check_source(
     file: &Path,
     known: Option<usize>,
     depth: usize,
+    modules: &HashMap<usize, HashSet<String>>,
 ) -> Vec<Finding> {
     let Ok(text) = std::fs::read_to_string(file) else {
         return Vec::new();
@@ -524,6 +545,7 @@ fn check_source(
             .flat_map(|other| plan.declared_external(other))
             .filter(|name| !declared_external.contains(name))
             .collect(),
+        modules: modules.get(&index),
         imports: HashMap::new(),
         items: HashSet::new(),
         found: Vec::new(),
@@ -1021,7 +1043,14 @@ impl<'a> Source<'a> {
                         add(tree, path, out);
                     }
                 }
-                syn::UseTree::Glob(_) => {}
+                syn::UseTree::Glob(_) => {
+                    if path
+                        .first()
+                        .is_some_and(|first| first == "super" || first == "self")
+                    {
+                        out.insert("*".to_string(), path.clone());
+                    }
+                }
             }
         }
         for item in items {
@@ -1058,7 +1087,10 @@ impl<'a> Source<'a> {
             return;
         }
         if !self.workspace.contains(name) {
-            if self.borrowed.contains(name) {
+            // `use super::*;` can bring in a module of the package that is named like the crate.
+            let module = self.imports.contains_key("*")
+                && self.modules.is_some_and(|modules| modules.contains(name));
+            if self.borrowed.contains(name) && !module {
                 self.report(
                     "undeclaredCrate",
                     named.span,

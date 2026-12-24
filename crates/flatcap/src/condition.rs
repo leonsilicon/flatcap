@@ -330,7 +330,7 @@ mod tests {
         let text =
             r#"any(target_os = "macos", all(target_os = "android", target_arch = "aarch64"))"#;
         let android = c(r#"target_os = "android""#);
-        let left = c(text).given(&[android.clone()]);
+        let left = c(text).given(std::slice::from_ref(&android));
         assert_eq!(left.to_string(), r#"target_arch = "aarch64""#);
         assert_eq!(c(text).given(&[c("unix")]), c(text));
         assert_eq!(Condition::all([&android, &android]), android);
