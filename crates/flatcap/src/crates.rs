@@ -1165,10 +1165,26 @@ impl Planner<'_> {
             };
             section(&mut out, &header, &entries);
         }
-        if self.workspace_table("lints").is_some() {
-            section(&mut out, "[lints]", inherit().as_object().unwrap());
+        for (tool, lints) in self.lints() {
+            let lints = lints.as_object().cloned().unwrap_or_default();
+            section(&mut out, &format!("[lints.{}]", toml_key(&tool)), &lints);
         }
         self.write(self.plan.folder.join("Cargo.toml"), out);
+    }
+
+    /// The lints of the workspace, and one more setting: to compile some packages, Cargo turns on the libraries of all
+    /// of them, and it would report each that these do not use.
+    fn lints(&self) -> Map<String, Value> {
+        let lints = self.workspace_table("lints");
+        let lints = lints.and_then(|table| serde_json::to_value(table).ok());
+        let mut lints = lints
+            .and_then(|lints| lints.as_object().cloned())
+            .unwrap_or_default();
+        let cargo = lints.entry("cargo").or_insert_with(|| Map::new().into());
+        if let Some(cargo) = cargo.as_object_mut() {
+            cargo.insert("unused_dependencies".to_string(), "allow".into());
+        }
+        lints
     }
 
     /// The `[features]` of the crate.

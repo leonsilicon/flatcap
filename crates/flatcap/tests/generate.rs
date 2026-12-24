@@ -456,6 +456,9 @@ cc = { version = "1.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 serde = { workspace = true, optional = true }
+
+[lints.cargo]
+unused_dependencies = "allow"
 "#
     );
     manifest(root);
@@ -1038,12 +1041,20 @@ fn the_crate_has_the_workspace_lints() {
     let root = dir.path();
     package(root, "a", json!({}), &[("+.rs", "")]);
     generate(root);
-    assert!(read(root, "packages/Cargo.toml").ends_with("\n[lints]\nworkspace = true\n"));
+    // Compiling some packages turns on the libraries of all, which Cargo would report as unused.
+    let cargo_lints = "\n[lints.cargo]\nunused_dependencies = \"allow\"\n";
+    let both = format!("\n[lints.rust]\nunused = \"warn\"\n{cargo_lints}");
+    let manifest = read(root, "packages/Cargo.toml");
+    assert!(manifest.ends_with(&both), "{manifest}");
     let cargo_toml = read(root, "Cargo.toml");
     let (rest, _) = cargo_toml.split_once("\n[workspace.lints").unwrap();
     write(root, "Cargo.toml", rest);
     generate(root);
-    assert!(!read(root, "packages/Cargo.toml").contains("[lints]"));
+    let manifest = read(root, "packages/Cargo.toml");
+    assert!(
+        manifest.ends_with(cargo_lints) && !manifest.contains("[lints.rust]"),
+        "{manifest}"
+    );
     cargo(root, &["check", "--workspace"]);
 }
 
