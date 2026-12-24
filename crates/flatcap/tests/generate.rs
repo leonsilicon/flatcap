@@ -949,8 +949,11 @@ fn a_crate_gets_what_its_platform_needs() {
         names.sort();
         names
     };
-    // No such computer has wasm32, so nothing needs one for both.
-    let mut expected = [std::env::consts::OS, "not-wasm32", "wasm32"];
+    // Rust knows no Mac with wasm32, so nothing needs a crate for both. It knows such a Linux.
+    let mut expected = vec![std::env::consts::OS, "not-wasm32", "wasm32"];
+    if cfg!(target_os = "linux") {
+        expected.push("linux-not-wasm32");
+    }
     expected.sort();
     assert_eq!(crates(), expected);
     fs::remove_dir_all(root.join("packages/org/example/window")).unwrap();
