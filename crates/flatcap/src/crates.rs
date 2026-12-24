@@ -937,21 +937,11 @@ impl Planner<'_> {
         item: &str,
         switch: &mut Switch,
     ) -> bool {
-        // The name of a package has a slash of its own, after the scope.
-        let scope = match item.starts_with(&self.root.scope_prefix) {
-            true => self.root.scope_prefix.len(),
-            false => 0,
-        };
-        let slash = item[scope..].find('/').map(|at| scope + at);
-        let (name, feature) = match slash {
-            _ if item.starts_with("dep:") => (&item[4..], None),
-            Some(slash) => (&item[..slash], Some(&item[slash + 1..])),
-            None if package.has_feature(item) => {
-                switch.always.switches.insert(item.to_string());
-                return true;
-            }
-            None => (item, None),
-        };
+        let (name, feature) = self.split_item(item);
+        if feature.is_none() && package.has_feature(item) {
+            switch.always.switches.insert(item.to_string());
+            return true;
+        }
         let weak = name.ends_with('?');
         let name = name.trim_end_matches('?');
         let target = self.package_named(name);
@@ -997,6 +987,24 @@ impl Planner<'_> {
         found
     }
 
+    /// The dependency that an entry of a feature list is about, with `?` if it has one, and the feature of it.
+    fn split_item<'a>(&self, item: &'a str) -> (&'a str, Option<&'a str>) {
+        if let Some(name) = item.strip_prefix("dep:") {
+            return (name, None);
+        }
+        // The name of a package has a slash of its own, after the scope.
+        let scope = self.root.scope_prefix.as_str();
+        let start = if item.starts_with(scope) {
+            scope.len()
+        } else {
+            0
+        };
+        match item[start..].find('/') {
+            Some(at) => (&item[..start + at], Some(&item[start + at + 1..])),
+            None => (item, None),
+        }
+    }
+
     /// The package that a feature list means by a name: by package name, or by the name of its crate.
     fn package_named(&self, name: &str) -> Option<usize> {
         let lib = normalize_crate_lib_name(name);
@@ -1009,15 +1017,8 @@ impl Planner<'_> {
     /// The features of a package that turn on an optional dependency on another.
     fn enabling_features(&self, package: &RustPackage, target: usize) -> Vec<String> {
         let names = |item: &&str| {
-            let name = item.strip_prefix("dep:").unwrap_or(item);
-            let scope = self.root.scope_prefix.as_str();
-            let start = if name.starts_with(scope) {
-                scope.len()
-            } else {
-                0
-            };
-            let end = name[start..].find('/').map_or(name.len(), |at| start + at);
-            !name[..end].ends_with('?') && self.package_named(&name[..end]) == Some(target)
+            let (name, _) = self.split_item(item);
+            self.package_named(name) == Some(target)
         };
         package
             .features()

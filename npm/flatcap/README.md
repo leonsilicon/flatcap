@@ -239,6 +239,19 @@ The entry file can re-export a package as a whole, as in `pub use org_example_cl
 own, because it is a module and rustc checks it. A package that is only for some platforms starts its `+.rs` with
 `#![cfg(…)]`.
 
+A macro for other packages keeps `#[macro_export]` and has a `pub use` below it, which makes it one more item of its
+package. `$crate` is the crate that all packages share, so the macro names its own package with it:
+
+```rust
+#[macro_export]
+macro_rules! seconds {
+    ($value:expr) => {
+        $crate::org_example_clock::Duration::from_secs($value)
+    };
+}
+pub use seconds;
+```
+
 **Apps.** A crate that something builds or runs is hand-written, outside `packagesDir`: an app, a library that another
 language links, a procedural macro. It lists the packages it uses as features, and names them through the crate:
 
