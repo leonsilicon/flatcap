@@ -1517,11 +1517,12 @@ impl Planner<'_> {
             // Where its #![cfg] is not met there is no module at all, but others may name it.
             let condition = match package.cfg.as_slice() {
                 [] => continue,
-                [only] => only.clone(),
-                many => format!("all({})", many.join(", ")),
+                [only] => format!("not({only})"),
+                many => format!("not(all({}))", many.join(", ")),
             };
             out.push_str(&format!(
-                "\n#[cfg(all(feature = \"{name}\", not({condition})))]\npub mod {name} {{}}\n"
+                "\n#[cfg(feature = \"{name}\")]\n{}\npub mod {name} {{}}\n",
+                cfg(&condition)
             ));
         }
         self.write(self.plan.folder.join(LIBRARY_FILE), out);
@@ -1574,8 +1575,11 @@ impl Planner<'_> {
                 .map(|user| format!("feature = \"{}\"", packages[*user].module))
                 .collect();
             modules.push(format!(
-                "#[cfg(any({}))]\n#[path = \"{}\"]\nmod {};\n",
-                users.join(", "),
+                "{}\n#[path = \"{}\"]\nmod {};\n",
+                cfg(&match users.as_slice() {
+                    [only] => only.clone(),
+                    many => format!("any({})", many.join(", ")),
+                }),
                 self.path_of(entry),
                 packages[index].module
             ));
@@ -2118,6 +2122,7 @@ use std::process::{Command, ExitCode, Stdio, Termination};
 {MODULES}
 fn main() -> ExitCode {
     // The folder of each package that has a build script, and that script.
+    #[rustfmt::skip]
     let scripts: &[(&str, fn() -> ExitCode)] = &[
 {SCRIPTS}    ];
     if let Ok(index) = std::env::var("FLATCAP_BUILD_SCRIPT") {
@@ -2192,6 +2197,53 @@ pub fn code_start(text: &str) -> usize {
         Some(rest) if !rest.trim_start().starts_with('[') => text.find('\n').unwrap_or(text.len()),
         _ => start,
     }
+}
+
+/// A `#[cfg(…)]` attribute, broken into lines where rustfmt breaks it.
+fn cfg(condition: &str) -> String {
+    format!("#[cfg({})]", laid_out(condition, ""))
+}
+
+/// A condition as rustfmt lays it out: a list of more than 70 characters has a line for each of its items.
+fn laid_out(condition: &str, indent: &str) -> String {
+    let list = condition
+        .split_once('(')
+        .and_then(|(name, rest)| Some((name, rest.strip_suffix(')')?)));
+    let Some((name, text)) = list else {
+        return condition.to_string();
+    };
+    let items = listed_items(text);
+    if let [only] = items.as_slice() {
+        return format!("{name}({})", laid_out(only, indent));
+    }
+    if text.len() <= 70 {
+        return condition.to_string();
+    }
+    let deeper = format!("{indent}    ");
+    let lines: Vec<String> = items
+        .iter()
+        .map(|item| format!("{deeper}{}", laid_out(item, &deeper)))
+        .collect();
+    format!("{name}(\n{}\n{indent})", lines.join(",\n"))
+}
+
+/// The items of `a, any(b, c), d = ","`, split at the commas that are in no list and no string.
+fn listed_items(text: &str) -> Vec<&str> {
+    let (mut items, mut start, mut depth, mut quoted) = (Vec::new(), 0, 0, false);
+    for (at, char) in text.char_indices() {
+        match char {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            ',' if !quoted && depth == 0 => {
+                items.push(text[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(text[start..].trim());
+    items
 }
 
 fn toml_string(value: &str) -> String {

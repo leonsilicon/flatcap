@@ -1126,7 +1126,7 @@ fn a_package_can_be_for_other_platforms() {
     package(root, "a/gated", json!({}), &[("+.rs", &gated)]);
     package(root, "a/tests", json!({}), &[("+.rs", "#![cfg(test)]\n")]);
     generate(root);
-    let empty = format!("\n#[cfg(all(feature = \"org_example_a_gated\", not({other})))]\npub mod org_example_a_gated {{}}\n");
+    let empty = format!("\n#[cfg(feature = \"org_example_a_gated\")]\n#[cfg(not({other}))]\npub mod org_example_a_gated {{}}\n");
     assert!(read(root, "packages/-lib.rs").contains(&empty));
     cargo(root, &["check", "--workspace", "--tests"]);
     cargo(root, &["check", "--workspace"]);
@@ -2285,4 +2285,46 @@ fn fix_stays_in_the_paths_it_is_given() {
     assert!(fs::read_to_string(root.join(file))
         .unwrap()
         .contains("pub(crate)"));
+}
+
+#[test]
+fn the_generated_code_is_as_rustfmt_writes_it() {
+    let dir = root();
+    let root = dir.path();
+    let names = [
+        "bundles",
+        "migrations.of-the-settings-store",
+        "records.of-the-settings-store",
+    ];
+    let system = |name: &str| format!("target_os = \"{name}\"");
+    let gate = format!(
+        "#![cfg(any(\n    {},\n    {},\n    all({}, {})\n))]\n",
+        system("android"),
+        system("macos"),
+        system("linux"),
+        "target_pointer_width = \"64\""
+    );
+    package(root, names[0], json!({}), &[("+.rs", "pub fn all() {}\n")]);
+    for name in &names[1..] {
+        let cargo = json!({ "build-dependencies": { "@-/org.example.bundles": "workspace:*" } });
+        let folder = name.replace('.', "/");
+        let files = [("+.rs", gate.as_str()), ("build.rs", "pub fn main() {}\n")];
+        package(root, &folder, cargo, &files);
+    }
+    generate(root);
+    let library = read(root, "packages/-lib.rs");
+    assert!(
+        library.contains("#[cfg(not(any(\n    target_os = "),
+        "{library}"
+    );
+    let script = read(root, "packages/-build.rs");
+    assert!(script.contains("#[cfg(any(\n    feature = "), "{script}");
+    let files = ["packages/-lib.rs", "packages/-build.rs"].map(|file| root.join(file));
+    let output = Command::new("rustfmt")
+        .args(["--check", "--edition", "2024"])
+        .args(files)
+        .output()
+        .unwrap();
+    let changes = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{changes}");
 }
