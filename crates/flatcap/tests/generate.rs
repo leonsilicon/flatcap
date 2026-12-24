@@ -1331,6 +1331,8 @@ fn cargo_runs_for_the_packages_it_is_given() {
     for name in [
         "@-/org.example.frame.tick",
         "packages/org/example/frame/tick",
+        "org.example.frame.tick",
+        "frame.tick",
         "tick",
         "frame/tick/step.rs",
     ] {

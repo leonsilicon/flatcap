@@ -261,10 +261,12 @@ fn package_named(plan: &Plan, here: &Path, name: &str) -> Result<Vec<usize>, Str
             return Ok(below);
         }
     }
-    let end = format!("/{}", name.trim_matches('/'));
+    // The end of its path, with the dots of a package name or with slashes.
+    let dotted = |path: &str| format!(".{}", path.trim_matches('/').replace('/', "."));
+    let end = dotted(name);
     let location = |index: usize| relative(&plan.folder, &plan.packages[index].info.dir);
     let matches: Vec<usize> = packages()
-        .filter(|(index, _)| format!("/{}", location(*index)).ends_with(&end))
+        .filter(|(index, _)| dotted(&location(*index)).ends_with(&end))
         .map(|(index, _)| index)
         .collect();
     match matches.as_slice() {
