@@ -112,7 +112,7 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
     let features: Vec<String> = features.into_iter().collect();
     cargo.args(["--no-default-features", "--features", &features.join(",")]);
     cargo.args(&args.args);
-    if args.command == "test" {
+    if matches!(args.command.as_str(), "test" | "t") {
         cargo.args(test_filters(&plan, &chosen, &args.args));
     }
     start(cargo)
@@ -182,7 +182,7 @@ fn platform(root: &Path, target: Option<&str>) -> Result<Platform, String> {
 /// Whether Cargo compiles tests, and so what only they use.
 fn compiles_tests(command: &str, args: &[String]) -> bool {
     let options = args.iter().take_while(|arg| *arg != "--");
-    matches!(command, "test" | "t" | "bench" | "nextest")
+    matches!(command, "test" | "t" | "bench")
         || options.into_iter().any(|arg| {
             matches!(
                 arg.as_str(),

@@ -684,6 +684,10 @@ fn the_tests_of_a_package_may_use_what_uses_it() {
     assert_eq!(feature(root, "org_example_a"), ["org_example_a_other"]);
     let folder = root.join("packages/org/example/a");
     let tests = view(&folder, &["test"]);
+    assert_eq!(
+        view(&folder, &["t"]).matches(" ... ok").count(),
+        tests.matches(" ... ok").count()
+    );
     assert!(tests.contains(named), "{tests}");
     assert!(tests.contains("with 2 packages that it needs"), "{tests}");
     let checked = view(&folder, &["check"]);
