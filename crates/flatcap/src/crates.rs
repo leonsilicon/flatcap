@@ -1782,7 +1782,8 @@ impl Libraries {
     }
 
     /// Whether packages use a library that is listed for build scripts too. `dep:` would turn on both, and so
-    /// compile for the target what only a build script needs. Build scripts have it always instead.
+    /// compile for the target what only a build script needs. Build scripts have it always instead: Cargo refuses
+    /// one library under two names.
     fn is_shared(&self, key: &str) -> bool {
         self.common.contains_key(key)
     }
