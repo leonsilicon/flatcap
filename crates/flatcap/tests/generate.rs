@@ -1412,6 +1412,13 @@ fn cargo_runs_for_the_packages_it_is_given() {
     // What Cargo and the tests get after that is the caller's.
     let shown = view(root, &["test", "app", "--", "--lib", "--", "steps"]);
     assert!(shown.contains("steps ... ok"), "{shown}");
+    // A test that Cargo gets the name of is the only one too, and an option's value is no such name.
+    let shown = view(root, &["test", "app", "--", "-j", "2", "steps"]);
+    assert!(shown.contains("steps ... ok"), "{shown}");
+    assert!(!shown.contains("runs ... ok"), "{shown}");
+    let shown = view(root, &["test", "app", "--", "-j", "2"]);
+    assert!(shown.contains("runs ... ok"), "{shown}");
+    assert!(!shown.contains("steps ... ok"), "{shown}");
 
     let refuse = |args: &[&str], reason: &str| {
         let (status, _, stderr) = flatcap(root, &[&["cargo"], args].concat());
@@ -1427,6 +1434,25 @@ fn cargo_runs_for_the_packages_it_is_given() {
         shown.contains("steps ... ok") && shown.contains("runs ... ok"),
         "{shown}"
     );
+}
+
+#[test]
+fn a_program_runs_in_the_folder_of_the_caller() {
+    let dir = root();
+    let root = dir.path();
+    package(
+        root,
+        "tool",
+        json!({ "bin": [{ "name": "tool", "path": "tool.rs" }] }),
+        &[(
+            "tool.rs",
+            "fn main() {\n    println!(\"in {}\", std::env::current_dir().unwrap().display());\n}\n",
+        )],
+    );
+    let folder = root.join("packages/org/example/tool");
+    let shown = view(&folder, &["run", "tool", "--", "--quiet", "--bin", "tool"]);
+    let expected = format!("in {}\n", folder.canonicalize().unwrap().display());
+    assert_eq!(shown, expected);
 }
 
 #[test]

@@ -59,8 +59,13 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
 
     let tests = compiles_tests(&args.command, &args.args);
     let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    cargo.current_dir(&root);
-    cargo.args([args.command.as_str(), "--package", &plan.crate_name]);
+    // Relative paths in the arguments, and in those of a program that Cargo runs, are the caller's.
+    if !inside(&root, &here) {
+        cargo.current_dir(&root);
+    }
+    cargo.arg(&args.command);
+    cargo.arg("--manifest-path").arg(root.join("Cargo.toml"));
+    cargo.args(["--package", &plan.crate_name]);
     if args.all {
         cargo.args(&args.args);
         return start(cargo);
@@ -94,16 +99,18 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         [one] => (*one).to_string(),
         many => format!("{} packages", many.len()),
     };
-    eprintln!(
-        "flatcap: cargo {} for {shown}, with {} that {} needs",
-        args.command,
-        plural(needed.len().saturating_sub(chosen.len()), "package"),
-        if names.len() == 1 {
-            "it"
-        } else {
-            "one of them"
-        },
-    );
+    if !is_quiet(&args.args) {
+        eprintln!(
+            "flatcap: cargo {} for {shown}, with {} that {} needs",
+            args.command,
+            plural(needed.len().saturating_sub(chosen.len()), "package"),
+            if names.len() == 1 {
+                "it"
+            } else {
+                "one of them"
+            },
+        );
+    }
     // With every library on, Cargo joins their features as for the whole crate, and compiles none of them again.
     // Some of them exist only for this computer's platform.
     if target.is_none() {
@@ -150,6 +157,11 @@ fn values<'a>(args: &'a [String], names: &'a [&str]) -> impl Iterator<Item = &'a
     })
 }
 
+fn is_quiet(args: &[String]) -> bool {
+    let mut options = args.iter().take_while(|arg| *arg != "--");
+    options.any(|arg| arg == "--quiet" || arg == "-q")
+}
+
 fn features(args: &[String]) -> Vec<String> {
     let lists = values(args, &["--features", "-F"]);
     let names = lists.flat_map(|list| list.split([',', ' ']));
@@ -193,30 +205,63 @@ fn compiles_tests(command: &str, args: &[String]) -> bool {
         })
 }
 
-/// The arguments that have only the tests of the chosen packages run, unless the caller names tests.
-fn test_filters(plan: &Plan, chosen: &[usize], args: &[String]) -> Vec<String> {
-    let own = args
-        .iter()
-        .position(|arg| arg == "--")
-        .map(|at| &args[at + 1..]);
-    let mut given = own.unwrap_or_default().iter();
-    while let Some(arg) = given.next() {
-        let takes_value = [
-            "--test-threads",
-            "--skip",
-            "--format",
-            "--color",
-            "--logfile",
-            "--shuffle-seed",
-            "-Z",
-        ];
-        if takes_value.contains(&arg.as_str()) {
-            given.next();
+/// Options of `cargo test` whose value is the next argument.
+const CARGO_VALUES: &[&str] = &[
+    "--package",
+    "-p",
+    "--exclude",
+    "--features",
+    "-F",
+    "--bin",
+    "--example",
+    "--test",
+    "--bench",
+    "--target",
+    "--profile",
+    "--jobs",
+    "-j",
+    "--manifest-path",
+    "--target-dir",
+    "--lockfile-path",
+    "--message-format",
+    "--color",
+    "--config",
+    "-Z",
+];
+/// The same for the program that runs the tests.
+const TEST_VALUES: &[&str] = &[
+    "--test-threads",
+    "--skip",
+    "--format",
+    "--color",
+    "--logfile",
+    "--shuffle-seed",
+    "-Z",
+];
+
+/// Whether an argument is no option and no option's value, so that it names a test.
+fn names_a_test(args: &[String], with_value: &[&str]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if with_value.contains(&arg.as_str()) {
+            args.next();
         } else if !arg.starts_with('-') {
-            return Vec::new();
+            return true;
         }
     }
-    let start = own.is_none().then(|| "--".to_string());
+    false
+}
+
+/// The arguments that have only the tests of the chosen packages run, unless the caller names tests.
+fn test_filters(plan: &Plan, chosen: &[usize], args: &[String]) -> Vec<String> {
+    let split = args.iter().position(|arg| arg == "--");
+    let (cargo, own) = args.split_at(split.unwrap_or(args.len()));
+    if names_a_test(cargo, CARGO_VALUES)
+        || names_a_test(own.get(1..).unwrap_or_default(), TEST_VALUES)
+    {
+        return Vec::new();
+    }
+    let start = split.is_none().then(|| "--".to_string());
     let modules = chosen
         .iter()
         .map(|at| format!("{}::", plan.packages[*at].module));
