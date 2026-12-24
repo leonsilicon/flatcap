@@ -448,6 +448,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 build = "-build.rs"
+exclude = ["node_modules"]
 
 [package.metadata.flatcap]
 org_example_native = { name = "@-/org.example.native", path = "org/example/native", metadata = { "docs.rs" = { all-features = true } } }
@@ -1277,6 +1278,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("no such luck"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_build_script_does_not_send_cargo_into_node_modules() {
+    let dir = root();
+    let root = dir.path();
+    let files = [("+.rs", ""), ("build.rs", "pub fn main() {}\n")];
+    package(root, "a", json!({}), &files);
+    // As npm packages that use each other are linked.
+    let folder = root.join("packages/org/example/a");
+    let modules = folder.join("node_modules/@-");
+    fs::create_dir_all(&modules).unwrap();
+    std::os::unix::fs::symlink(&folder, modules.join("org.example.a")).unwrap();
+    generate(root);
+    // Cargo warns about the loop if it goes there.
+    cargo(root, &["check", "-p", "demo"]);
 }
 
 #[test]

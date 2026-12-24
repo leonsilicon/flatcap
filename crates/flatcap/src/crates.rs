@@ -22,7 +22,7 @@ use crate::rust::{
 use crate::settings::Settings;
 use crate::switches::{Active, AppCrates, Switch, Switches, APPS};
 use crate::workspace::{Root, Roots};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1241,6 +1241,10 @@ impl Planner<'_> {
         }
         if packages.iter().any(|p| p.build_script.is_some()) {
             table.insert("build".into(), Value::String(BUILD_FILE.to_string()));
+            // Before a build script's first run, Cargo looks for the newest of the package's files. It takes the list
+            // from git only when git tracks the `Cargo.toml`. This one is ignored, so Cargo walks the whole folder and
+            // follows links, and packages that link to each other in `node_modules` never end.
+            table.insert("exclude".into(), json!(["node_modules"]));
         }
         section(&mut out, "[package]", &table);
         // Cargo leaves this to the tools that read it: which module is which package, where, and with what metadata.
