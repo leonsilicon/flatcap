@@ -18,8 +18,8 @@ jobs:
             target
           key: flatcap-ci-${{ hashFiles('Cargo.lock') }}
       - run: cargo fmt --check
-      - run: cargo clippy --locked --release --workspace -- -D warnings
-      - run: cargo test --locked --release --workspace
+      - run: cargo clippy --locked --release -p flatcap -- -D warnings
+      - run: cargo test --locked --release -p flatcap
       - run: cargo build --locked --release -p flatcap
       # The rule suite, run against the release binary.
       - run: node --test tests/check.test.js

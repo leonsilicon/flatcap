@@ -290,11 +290,11 @@ follows `--` goes to Cargo: `--test` takes the name that `package.json` gives a 
 folder, which is also where `run` starts a program. With `--quiet`, flatcap prints nothing of its own.
 
 **Too little memory.** The compiler holds the whole crate in memory. Where that does not fit, such as on a small CI
-machine, [`cargo knife`](https://github.com/leonsilicon/flatcap/tree/main/crates/cargo-knife) compiles it in slices, one
-after the other. It takes any Cargo command:
+machine, [`cargo knife`](https://github.com/leonsilicon/cargo-knife) compiles it in slices, one after the other. It takes
+any Cargo command:
 
 ```sh
-cargo install --git https://github.com/leonsilicon/flatcap cargo-knife
+cargo install cargo-knife
 cargo knife build --release
 ```
 

@@ -2361,14 +2361,22 @@ fn passed(shown: &str) -> Vec<&str> {
     names
 }
 
-/// The program of `cargo knife`, which is beside flatcap's once it is built.
+/// The program of `cargo knife`, which Cargo installs once.
 fn knife() -> PathBuf {
-    let mut cargo = Command::new(env!("CARGO"));
-    cargo.args(["build", "--quiet", "--locked", "--package", "cargo-knife"]);
-    cargo.args((!cfg!(debug_assertions)).then_some("--release"));
-    let status = cargo.current_dir(env!("CARGO_MANIFEST_DIR")).status();
-    assert!(status.unwrap().success());
-    Path::new(env!("CARGO_BIN_EXE_flatcap")).with_file_name("cargo-knife")
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-knife-0.1.0");
+    let program = folder.join("bin/cargo-knife");
+    if !program.exists() {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.args([
+            "install",
+            "--quiet",
+            "--locked",
+            "cargo-knife@0.1.0",
+            "--root",
+        ]);
+        assert!(cargo.arg(folder).status().unwrap().success());
+    }
+    program
 }
 
 #[test]
