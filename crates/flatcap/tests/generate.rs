@@ -796,6 +796,57 @@ fn a_crate_outside_the_packages_lists_the_ones_it_uses() {
 }
 
 #[test]
+fn a_package_cannot_use_an_app() {
+    let dir = root();
+    let root = dir.path();
+    package(root, "a", json!({}), &[("+.rs", "")]);
+    let krate = |name: &str, dependencies: &str| {
+        let manifest = format!("[package]\nname = \"{name}\"\nedition.workspace = true\n\n[lib]\npath = \"+.rs\"\n\n{dependencies}");
+        write(
+            root,
+            &format!("apps/one/crates/{name}/Cargo.toml"),
+            &manifest,
+        );
+        write(root, &format!("apps/one/crates/{name}/+.rs"), "");
+    };
+    krate(
+        "server",
+        "[dependencies]\ndemo = { workspace = true, features = [\"org_example_a\"] }\n",
+    );
+    krate(
+        "client",
+        "[target.'cfg(unix)'.dependencies]\nserver = { path = \"../server\" }\n",
+    );
+    krate(
+        "plain",
+        "[dev-dependencies]\ndemo = { workspace = true, features = [] }\n",
+    );
+    let entries = ["server", "client", "plain"]
+        .map(|name| format!("{name} = {{ path = \"apps/one/crates/{name}\" }}\n"));
+    let manifest = read(root, "Cargo.toml");
+    write(
+        root,
+        "Cargo.toml",
+        &format!(
+            "{manifest}\n[workspace.dependencies]\ndemo = {{ package = \"demo-apps\", path = \"packages/-apps\" }}\n{}",
+            entries.concat()
+        ),
+    );
+    package(
+        root,
+        "b",
+        json!({ "dev-dependencies": { "server": "catalog:", "client": "catalog:", "plain": "catalog:" } }),
+        &[("+.rs", "")],
+    );
+    let refused = problems(root);
+    for name in ["server", "client"] {
+        let expected = format!("b/package.json: cargo.dev-dependencies: {name} uses packages");
+        assert!(refused.contains(&expected), "{expected}\n---\n{refused}");
+    }
+    assert!(!refused.contains("plain uses packages"), "{refused}");
+}
+
+#[test]
 fn a_crate_gets_what_its_platform_needs() {
     let dir = root();
     let root = dir.path();

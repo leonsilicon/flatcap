@@ -268,6 +268,9 @@ It gets those packages, what they need on the platform it is built for, and the 
 `flatcap check` reports a package that the code uses and the list lacks, which `--fix` adds, and one that is listed and
 not used. A package's default features have a feature of their own, `org_example_window+default`.
 
+Apps use packages, never the other way around: a package cannot list a crate that uses packages, not even for its
+tests. A test that needs an app belongs to the app.
+
 **One package at a time.** `flatcap cargo` runs Cargo on some packages with what they need, and leaves the rest of the
 crate out:
 

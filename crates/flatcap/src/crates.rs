@@ -441,6 +441,27 @@ pub fn cargo_table(disk: &Disk, dir: &Path) -> Option<toml::Table> {
     disk.cargo(dir).map(|cargo| cargo.table.clone())
 }
 
+/// Every dependency table of a Cargo.toml, with the names that lead to it.
+pub fn dependency_tables(manifest: &toml::Table) -> Vec<(Vec<String>, &toml::Table)> {
+    let mut tables: Vec<(Vec<String>, &toml::Table)> = vec![(Vec::new(), manifest)];
+    let targets = manifest.get("target").and_then(toml::Value::as_table);
+    tables.extend(targets.into_iter().flatten().filter_map(|(name, table)| {
+        Some((vec!["target".to_string(), name.clone()], table.as_table()?))
+    }));
+    let mut out = Vec::new();
+    for (names, table) in tables {
+        for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(found) = table.get(key).and_then(toml::Value::as_table) {
+                out.push((
+                    names.iter().cloned().chain([key.to_string()]).collect(),
+                    found,
+                ));
+            }
+        }
+    }
+    out
+}
+
 struct Planner<'a> {
     root: &'a Root<'a>,
     /// Attributes of the whole crate, such as `recursion_limit = "512"`.
@@ -465,6 +486,37 @@ impl Planner<'_> {
             .as_table()?
             .get(key)?
             .as_table()
+    }
+
+    /// Whether a crate of this repository uses packages, itself or through another one.
+    fn uses_packages(&self, dir: &Path, seen: &mut HashSet<PathBuf>) -> bool {
+        if inside(&self.plan.folder, dir) {
+            return *dir == self.plan.folder || *dir == self.plan.folder.join(APPS);
+        }
+        if !seen.insert(dir.to_path_buf()) {
+            return false;
+        }
+        let Some(manifest) = cargo_table(self.root.disk, dir) else {
+            return false;
+        };
+        let tables = dependency_tables(&manifest).into_iter();
+        let mut entries = tables
+            .filter(|(names, _)| names.last().is_none_or(|name| name != "dev-dependencies"))
+            .flat_map(|(_, table)| table);
+        entries.any(|(name, spec)| {
+            self.crate_dir(dir, name, spec)
+                .is_some_and(|dir| self.uses_packages(&dir, seen))
+        })
+    }
+
+    /// The folder of a dependency that a crate in `dir` takes from a path.
+    fn crate_dir(&self, dir: &Path, name: &str, spec: &toml::Value) -> Option<PathBuf> {
+        let path = |spec: &toml::Value| spec.get("path")?.as_str().map(str::to_owned);
+        if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+            let shared = self.workspace_table("dependencies")?.get(name)?;
+            return Some(resolve(&self.root.dir, &path(shared)?));
+        }
+        Some(resolve(dir, &path(spec)?))
     }
 
     fn collect(&mut self, infos: &[Arc<PackageInfo>]) {
@@ -546,6 +598,17 @@ impl Planner<'_> {
             .workspace_table("dependencies")
             .map(|t| t.keys().cloned().collect())
             .unwrap_or_default();
+        // The crates of apps, which are above the packages.
+        let above: HashSet<String> = self
+            .workspace_table("dependencies")
+            .into_iter()
+            .flatten()
+            .filter(|(name, spec)| {
+                self.crate_dir(&self.root.dir, name, spec)
+                    .is_some_and(|dir| self.uses_packages(&dir, &mut HashSet::new()))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         let scope = self.root.scope_prefix.clone();
         for index in 0..self.plan.packages.len() {
             let info = self.plan.packages[index].info.clone();
@@ -672,6 +735,11 @@ impl Planner<'_> {
                             {
                                 problems.push(format!(
                                     "cargo.{table_key}: {name} is missing from the root [workspace.dependencies]"
+                                ));
+                            }
+                            if above.contains(name) && spec.contains_key("workspace") {
+                                problems.push(format!(
+                                    "cargo.{table_key}: {name} uses packages, so no package can use it: Cargo would compile what it uses with every package. Move the code or test that needs it there"
                                 ));
                             }
                             Source::External(name.clone())

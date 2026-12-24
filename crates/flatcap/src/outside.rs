@@ -2,7 +2,7 @@
 //! of packages, and the crates outside packagesDir, such as the ones that apps ship. A package is a module of the
 //! crate there, not a crate of its own, and such a crate lists the packages it uses as features.
 
-use crate::crates::{cargo_table, code_start, Plan};
+use crate::crates::{cargo_table, code_start, dependency_tables, Plan};
 use crate::disk::{Disk, Kind};
 use crate::fix::Fix;
 use crate::generated::has_generated_notice;
@@ -403,27 +403,6 @@ fn features(spec: &toml::Value) -> Vec<String> {
     let list = spec.get("features").and_then(toml::Value::as_array);
     let names = list.into_iter().flatten().filter_map(toml::Value::as_str);
     names.map(str::to_owned).collect()
-}
-
-/// Every dependency table of a Cargo.toml, with the names that lead to it.
-fn dependency_tables(manifest: &toml::Table) -> Vec<(Vec<String>, &toml::Table)> {
-    let mut tables: Vec<(Vec<String>, &toml::Table)> = vec![(Vec::new(), manifest)];
-    let targets = manifest.get("target").and_then(toml::Value::as_table);
-    tables.extend(targets.into_iter().flatten().filter_map(|(name, table)| {
-        Some((vec!["target".to_string(), name.clone()], table.as_table()?))
-    }));
-    let mut out = Vec::new();
-    for (names, table) in tables {
-        for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(found) = table.get(key).and_then(toml::Value::as_table) {
-                out.push((
-                    names.iter().cloned().chain([key.to_string()]).collect(),
-                    found,
-                ));
-            }
-        }
-    }
-    out
 }
 
 /// The Rust files of a crate outside packagesDir, and whether only its tests can use each.
