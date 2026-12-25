@@ -475,10 +475,12 @@ fn check_app(
         findings.push(finding_about(root, &shown, PACKAGES, "wholeCrate", message));
         return findings;
     }
+    let switched = switched_on(app);
     let listed = |tests: bool| -> HashSet<&str> {
         let entries = app.entries.iter().filter(|(_, dev, _)| tests || !*dev);
         let features = entries.flat_map(|(_, _, features)| features);
-        features.map(String::as_str).collect()
+        let features = features.map(String::as_str);
+        features.chain(switched.iter().copied()).collect()
     };
     let (normal, any) = (listed(false), listed(true));
     let has_tests_entry = app.entries.iter().any(|(_, dev, _)| *dev);
@@ -515,7 +517,7 @@ fn check_app(
             .collect();
         if !unused.is_empty() && !opaque {
             let message = format!(
-                "{shown}: the features of {entry} list packages that the code does not use: remove {}. To keep one for what it does on its own, write use {}::{} as _;",
+                "{shown}: the features of {entry} list packages that the code does not use: remove {}. To keep one for what it does on its own, write #[allow(unused_imports)] use {}::{} as _;",
                 unused.join(", "),
                 plan.lib_name,
                 unused[0],
@@ -530,6 +532,23 @@ fn check_app(
         }
     }
     findings
+}
+
+/// The packages that features of the app turn on, as `demo/org_example_window`. A build without such a feature does
+/// without the package.
+fn switched_on(app: &App) -> Vec<&str> {
+    let features = app.manifest.get("features").and_then(toml::Value::as_table);
+    let lists = features.into_iter().flat_map(toml::Table::values);
+    let items = lists.filter_map(toml::Value::as_array).flatten();
+    items
+        .filter_map(|item| item.as_str()?.split_once('/'))
+        .filter(|(key, _)| {
+            let key = key.strip_suffix('?').unwrap_or(key);
+            let mut keys = app.entries.iter().filter_map(|(names, _, _)| names.last());
+            keys.any(|name| name == key)
+        })
+        .map(|(_, feature)| feature)
+        .collect()
 }
 
 /// The edit that gives a dependency this list of features: the one `features = […]` whose replacement changes

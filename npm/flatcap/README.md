@@ -273,6 +273,16 @@ It gets those packages, what they need on the platform it is built for, and the 
 `flatcap check` reports a package that the code uses and the list lacks, which `--fix` adds, and one that is listed and
 not used. A package's default features have a feature of their own, `org_example_window+default`.
 
+A feature of the app can turn a package on too, for builds that do without it otherwise. Such a package stays out of the
+list, and `flatcap check` counts it as listed:
+
+```toml
+[features]
+extra = ["demo/org_example_window"]
+```
+
+Cargo then takes it on every platform. A package for one platform goes in the list of that platform's dependencies.
+
 Apps use packages, never the other way around: a package cannot list a crate that uses packages, not even for its
 tests. A test that needs an app belongs to the app.
 

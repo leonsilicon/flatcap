@@ -827,6 +827,42 @@ fn a_crate_outside_the_packages_lists_the_ones_it_uses() {
     assert_eq!(flatcap(root, &args).0, 0);
     assert!(cargo(root, &["test", "-p", "app"]).contains("it ... ok"));
 
+    // A feature of the app can turn a package on, and builds without it do without the package.
+    let switched = "[features]\nextra = [\"demo/org_example_a_c\"]\n\n[dependencies]\ndemo = { workspace = true, features = [\"org_example_a\"] }\n";
+    let main = "fn main() {\n    println!(\"{}\", demo::org_example_a::n());\n    #[cfg(feature = \"extra\")]\n    println!(\"{}\", demo::org_example_a_c::n());\n}\n";
+    app(root, switched, main);
+    fs::remove_dir_all(root.join("apps/one/crates/app/tests")).unwrap();
+    let manifest = read(root, "apps/one/crates/app/Cargo.toml");
+    let (code, shown, _) = flatcap(root, &args);
+    assert_eq!(code, 0, "{shown}");
+    fix(root);
+    assert_eq!(read(root, "apps/one/crates/app/Cargo.toml"), manifest);
+    assert_eq!(cargo(root, &["run", "-p", "app"]), "8\n");
+    let extra = ["run", "-p", "app", "--features", "extra"];
+    assert_eq!(cargo(root, &extra), "8\n1\n");
+    // Those of another dependency are not packages.
+    app(root, &switched.replace("\"demo/", "\"other/"), main);
+    let (_, shown, _) = flatcap(root, &args);
+    assert!(
+        shown.contains("must list the packages the code uses: add org_example_a_c."),
+        "{shown}"
+    );
+
+    // One that is there for what it does on its own, written as the message says, compiles without a warning.
+    let alone = "[dependencies]\ndemo = { workspace = true, features = [\"org_example_a_c\"] }\n";
+    app(root, alone, "fn main() {}\n");
+    let (_, shown, _) = flatcap(root, &args);
+    let line = "#[allow(unused_imports)] use demo::org_example_a_c as _;";
+    assert!(shown.contains(line), "{shown}");
+    app(
+        root,
+        alone,
+        &format!("#![deny(warnings)]\n{line}\nfn main() {{}}\n"),
+    );
+    let (code, shown, _) = flatcap(root, &args);
+    assert_eq!(code, 0, "{shown}");
+    cargo(root, &["run", "-p", "app"]);
+
     // The crate with all of them does not follow the platform.
     app(
         root,
