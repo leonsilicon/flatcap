@@ -2,6 +2,8 @@
 
 use crate::disk::{Disk, Kind, PackageInfo};
 use crate::paths::*;
+use crate::resolve::module_files;
+use crate::resolve_cargo::{targets_of, TargetKind};
 use crate::switches::APPS;
 use crate::workspace::{unmarked, Root};
 use rayon::prelude::*;
@@ -304,6 +306,24 @@ fn declared_test_bench_paths(cargo: &Table) -> Vec<String> {
         }
     }
     paths
+}
+
+/// Which of a package's files no target compiles, not even as a module, so that tests in them never run. It names
+/// no file at all when the package has a `mod` that cannot be followed for certain.
+fn uncompiled(disk: &Disk, cargo: &Table, dir: &Path, mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    // Whatever a build script includes is not tested either.
+    let targets = targets_of(disk, cargo, dir, "", false).into_iter();
+    for target in targets.filter(|target| target.kind != TargetKind::Build) {
+        if files.is_empty() {
+            break;
+        }
+        let (compiled, sure) = module_files(disk, &target.root);
+        if !sure {
+            return Vec::new();
+        }
+        files.retain(|file| !compiled.iter().any(|(path, _)| path == file));
+    }
+    files
 }
 
 const ROOT_RUST_SKIP_DIRS: [&str; 13] = [
@@ -808,17 +828,18 @@ pub fn rust_package_problems(
     let tests_dir = info.dir.join("__tests__");
     let declared = declared_test_bench_paths(cargo);
     if disk.exists(&tests_dir) {
-        for entry in disk.list(&tests_dir).iter() {
-            let name = &*entry.name;
-            if entry.kind == Kind::Dir || !name.ends_with(".rs") {
-                continue;
-            }
-            let rel = format!("__tests__/{name}");
-            if !declared.contains(&rel) {
-                problems.push(format!(
-                    "{cargo_rel}: declare [[test]] or [[bench]] with path = \"{rel}\""
-                ));
-            }
+        let undeclared: Vec<PathBuf> = disk
+            .list(&tests_dir)
+            .iter()
+            .filter(|entry| entry.kind != Kind::Dir && entry.name.ends_with(".rs"))
+            .filter(|entry| !declared.contains(&format!("__tests__/{}", entry.name)))
+            .map(|entry| tests_dir.join(&*entry.name))
+            .collect();
+        for file in uncompiled(disk, cargo, &info.dir, undeclared) {
+            let rel = relative(&info.dir, &file);
+            problems.push(format!(
+                "{cargo_rel}: nothing compiles {rel}; declare [[test]] or [[bench]] with path = \"{rel}\", or include it with `mod`"
+            ));
         }
         for rel in &declared {
             if !rel.starts_with("__tests__/") {

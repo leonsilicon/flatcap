@@ -364,6 +364,94 @@ path = "packages/org/example/bin-only"
     );
 }
 
+/// Problems in the manifest of the one Rust package of a workspace, which has these files besides its manifests.
+fn rust_package(targets: &str, files: &[(&str, &str)]) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "package.json",
+        r#"{"private":true,"type":"module","workspaces":["packages/**"]}"#,
+    );
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"packages/org/example/sound\"]\n\n[workspace.dependencies.org-example-sound]\npath = \"packages/org/example/sound\"\n",
+    );
+    let cargo =
+        format!("[package]\nname = \"org-example-sound\"\nversion = \"0.1.0\"\n\n{targets}");
+    let manifests = [
+        (
+            "package.json",
+            r#"{"name":"@-/org.example.sound","type":"module"}"#,
+        ),
+        ("README.md", "# @-/org.example.sound\n"),
+        ("Cargo.toml", cargo.as_str()),
+    ];
+    for (file, text) in manifests.iter().chain(files) {
+        write(root, &format!("packages/org/example/sound/{file}"), text);
+    }
+    let (_, findings) = run(root, &["--rule", "package-manifest"]);
+    let findings = findings.as_array().unwrap();
+    findings
+        .iter()
+        .flat_map(|finding| finding["message"].as_str().unwrap().split("; "))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_test_file_is_reported_only_when_nothing_compiles_it() {
+    let targets =
+        "[lib]\npath = \"+.rs\"\n\n[[test]]\nname = \"run\"\npath = \"__tests__/main.rs\"\n";
+    let used = [
+        ("+.rs", "mod mixer;\npub mod queue {\n    #[cfg(test)]\n    #[path = \"../__tests__/queue.rs\"]\n    mod tests;\n}\n"),
+        ("mixer.rs", "#[cfg(test)]\n#[path = \"__tests__/mixer.rs\"]\nmod tests;\n"),
+        ("__tests__/mixer.rs", "mod support;\n"),
+        ("__tests__/support.rs", ""),
+        ("__tests__/queue.rs", ""),
+        ("__tests__/main.rs", "mod helpers;\n"),
+        ("__tests__/helpers.rs", ""),
+    ];
+    assert_eq!(rust_package(targets, &used), Vec::<String>::new());
+
+    // Neither a comment, nor a file that is no module itself, nor the build script makes a file a test.
+    let unused = [
+        ("+.rs", "// #[path = \"__tests__/old.rs\"]\n// mod old;\n"),
+        ("stray.rs", "#[path = \"__tests__/stray.rs\"]\nmod tests;\n"),
+        (
+            "build.rs",
+            "#[path = \"__tests__/build.rs\"]\nmod tests;\nfn main() {}\n",
+        ),
+        ("__tests__/build.rs", ""),
+        ("__tests__/main.rs", ""),
+        ("__tests__/old.rs", "mod older;\n"),
+        ("__tests__/older.rs", ""),
+        ("__tests__/stray.rs", ""),
+    ];
+    let problems = rust_package(targets, &unused);
+    let named: Vec<&str> = problems
+        .iter()
+        .filter_map(|problem| problem.split_once("nothing compiles ")?.1.split(';').next())
+        .collect();
+    assert_eq!(
+        named,
+        ["build", "old", "older", "stray"].map(|name| format!("__tests__/{name}.rs")),
+        "{problems:?}"
+    );
+
+    // Where a module's file depends on the platform, what is left out is not known.
+    let unsure = [
+        (
+            "+.rs",
+            "#[cfg_attr(unix, path = \"__tests__/unix.rs\")]\nmod tests;\n",
+        ),
+        ("__tests__/main.rs", ""),
+        ("__tests__/unix.rs", ""),
+    ];
+    assert_eq!(rust_package(targets, &unsure), Vec::<String>::new());
+}
+
 fn rules_at(findings: &serde_json::Value) -> Vec<(String, String)> {
     findings
         .as_array()

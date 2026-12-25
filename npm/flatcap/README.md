@@ -154,8 +154,10 @@ directory (`lib.rs`, `grab.rs`, …). Alternative layouts declared via `[lib].pa
 package root or `[lib] path = "rust/entry.rs"` in a custom flat directory) and `[[bin]].path` for bin-only crates are
 always supported; when sources live at the package root, sibling `.rs` files must remain flat (no nested `.rs`
 subfolders unless listed in `allowRustSrcSubfolders`, and no stray `src/`). `build.rs` sits beside `Cargo.toml`.
-Integration tests and benches live in `__tests__/` and are declared with `[[test]]` / `[[bench]]` and `path`. Packages
-do not use `tests/`, `benches/`, `examples/` or `crates/` directories. `package-manifest` checks:
+Integration tests and benches live in `__tests__/` and are declared with `[[test]]` / `[[bench]]` and `path`. Their
+modules can be beside them, and so can unit tests, which stay modules of the code they test:
+`#[cfg(test)] #[path = "__tests__/grab.rs"] mod tests;`. A file there that nothing compiles is reported. Packages do
+not use `tests/`, `benches/`, `examples/` or `crates/` directories. `package-manifest` checks:
 
 - **Home:** `[package]` `Cargo.toml` files under `packagesDir` sit beside `package.json`.
 - **Name:** `[package].name` is the package path under `packagesDir`, minus `crateOwnerPrefix`, with path segments

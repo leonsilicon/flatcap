@@ -292,7 +292,8 @@ fn locate_dependency(text: &str, key: &str) -> Range<usize> {
         .unwrap_or(0..0)
 }
 
-fn targets_of(
+/// The targets Cargo has for a package, in the order it lists them.
+pub(crate) fn targets_of(
     disk: &Disk,
     manifest: &Table,
     dir: &Path,
