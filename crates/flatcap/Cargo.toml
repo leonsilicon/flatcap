@@ -1,6 +1,6 @@
 [package]
 name = "flatcap"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 rust-version = "1.94"
 description = "The Flatcap monorepo layout, checked natively in one parallel pass"
