@@ -1,5 +1,6 @@
 //! Rust package rules, and the workspace scan that `package-manifest` shares between files.
 
+use crate::crates::PARTS;
 use crate::disk::{Disk, Kind, PackageInfo};
 use crate::paths::*;
 use crate::resolve::module_files;
@@ -930,7 +931,9 @@ fn truthy_toml(value: &Value) -> bool {
 /// Whether `dir` is the crate that all packages are, or the one through which apps use it.
 fn is_shared_crate(root: &Root, dir: &Path) -> bool {
     root.settings.shared_crate.is_some()
-        && (dir == root.packages || dir == root.packages.join(APPS))
+        && (dir == root.packages
+            || dir == root.packages.join(APPS)
+            || dir.parent() == Some(&root.packages.join(PARTS)))
 }
 
 /// Cargo packages under packagesDir with no package.json beside them.

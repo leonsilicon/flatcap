@@ -51,14 +51,14 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         None => find_root(&here).ok_or("no package.json here or above has a flatcap field")?,
     };
     let settings = load_config(args.settings.as_deref(), &root)?.settings;
-    let Some(plan) = generated_plan(&settings, &root)? else {
+    let Some(plan) = generated_plan(&settings, &root, false)? else {
         return Ok(ExitCode::from(1));
     };
     plan.write()
         .map_err(|error| format!("cannot write the generated files: {error}"))?;
 
     let tests = compiles_tests(&args.command, &args.args);
-    let cargo = |args_of_view: &[String], rest: &[String]| {
+    let cargo = |parts: &BTreeSet<&str>, args_of_view: &[String], rest: &[String]| {
         let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         // Relative paths in the arguments, and in those of a program that Cargo runs, are the caller's.
         if !inside(&root, &here) {
@@ -67,11 +67,14 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         cargo.arg(&args.command);
         cargo.arg("--manifest-path").arg(root.join("Cargo.toml"));
         cargo.args(["--package", &plan.crate_name]);
+        cargo.args(parts.iter().flat_map(|name| ["--package", name]));
         cargo.args(args_of_view).args(rest);
         start(cargo)
     };
     if args.all {
-        return cargo(&[], &args.args);
+        let every = plan.parts.iter().map(|part| part.name.as_str());
+        let every = every.filter(|_| compiles_each(&args.command));
+        return cargo(&every.collect(), &[], &args.args);
     }
 
     let chosen = match &args.changed {
@@ -125,9 +128,12 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         "--features".to_string(),
         list,
     ];
+    let parts = chosen.iter().filter_map(|at| *plan.part_of.get(*at)?);
+    let parts = parts.filter(|_| compiles_each(&args.command));
+    let parts: BTreeSet<&str> = parts.map(|part| plan.parts[part].name.as_str()).collect();
     let mut result = ExitCode::SUCCESS;
     for run in runs(&plan, &chosen, args, &features, &platform) {
-        let code = cargo(&view, &run)?;
+        let code = cargo(&parts, &view, &run)?;
         if code != ExitCode::SUCCESS {
             if !args.args.iter().any(|arg| arg == "--no-fail-fast") {
                 return Ok(code);
@@ -136,6 +142,15 @@ pub fn run(args: &Args) -> Result<ExitCode, String> {
         }
     }
     Ok(result)
+}
+
+/// Whether a Cargo command is about the code of the crates it is given, and not only about what they are for others.
+/// The rest get the crate itself, which has all programs, and compiles what it needs.
+fn compiles_each(command: &str) -> bool {
+    matches!(
+        command,
+        "check" | "c" | "clippy" | "test" | "t" | "bench" | "fix"
+    )
 }
 
 fn plural(count: usize, noun: &str) -> String {

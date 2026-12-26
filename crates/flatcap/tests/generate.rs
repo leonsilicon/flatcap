@@ -2461,3 +2461,318 @@ fn cargo_knife_compiles_the_crate_in_slices() {
     // Neither the files of the workspace nor what Cargo knows about it change.
     assert_eq!(flatcap(root, &["generate", "--check"]).0, 0);
 }
+
+const PACKAGES: &str = r#","split":"packages""#;
+const SLICES: &str = r#","split":{"slices":3}"#;
+
+/// The crates of the workspace that Cargo compiled, without the prefix that they share.
+fn compiled(root: &Path, args: &[&str]) -> Vec<String> {
+    let output = Command::new(env!("CARGO"))
+        .args(args)
+        .current_dir(root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .unwrap();
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{said}");
+    assert!(!said.contains("warning"), "{said}");
+    let lines = said.lines().map(str::trim);
+    let lines = lines.filter_map(|line| {
+        let name = line
+            .strip_prefix("Compiling ")
+            .or(line.strip_prefix("Checking "))?;
+        Some(
+            name.split(' ')
+                .next()?
+                .replace("demo-package-org_example_", ""),
+        )
+    });
+    let mut names: Vec<String> = lines.collect();
+    names.sort();
+    names
+}
+
+/// A workspace with what a crate of its own could get wrong: a script that uses a package, tests that use what uses
+/// them, a library, features of several packages, a package without a library and one for another platform.
+fn varied() -> tempfile::TempDir {
+    let dir = workspace();
+    let root = dir.path();
+    let manifest =
+        read(root, "Cargo.toml") + "\n[workspace.dependencies]\noutside = { path = \"outside\" }\n";
+    write(root, "Cargo.toml", &manifest);
+    let outside = "[package]\nname = \"outside\"\nedition = \"2024\"\n\n[features]\nmore = []\n\n[lints]\nworkspace = true\n";
+    write(root, "outside/Cargo.toml", outside);
+    write(
+        root,
+        "outside/src/lib.rs",
+        "pub const MORE: bool = cfg!(feature = \"more\");\n",
+    );
+    let mut maker = json!({ "dev-dependencies": { "@-/org.example.user": "workspace:*" } });
+    maker["build-dependencies"] = json!({ "@-/org.example.util": "workspace:*" });
+    let code = "pub const MADE: &str = env!(\"MADE\");\n\n/// ```\n/// assert_eq!(demo::org_example_made::one(), 1);\n/// ```\npub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn made() {\n        let made: &str = super::super::org_example_user::MADE;\n        assert_eq!(made, \"4\");\n        assert!(module_path!().starts_with(\"demo::org_example_made::\"));\n    }\n}\n";
+    let script = "pub fn main() {\n    let made = super::org_example_util::double(2);\n    println!(\"cargo::rustc-env=MADE={made}\");\n}\n";
+    package(
+        root,
+        "made",
+        maker,
+        &[
+            (
+                "+.rs",
+                &format!("{WIRING}mod code;\npub use code::{{MADE, one}};\n"),
+            ),
+            ("code.rs", code),
+            ("build.rs", script),
+        ],
+    );
+    let mut user = uses(&["made", "elsewhere", "sharing"]);
+    user["dependencies"]["outside"] = json!({ "workspace": true, "optional": true });
+    user["features"] = json!({ "loud": ["dep:outside", "outside?/more", "shared"], "shared": [] });
+    user["bin"] = json!([{ "name": "user", "path": "_user.rs" }]);
+    let code = "pub use super::org_example_made::MADE;\n\n#[cfg(feature = \"loud\")]\npub const LOUD: bool = outside::MORE;\n#[cfg(not(feature = \"loud\"))]\npub const LOUD: bool = false;\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn quiet() {\n        assert_eq!(super::LOUD, cfg!(feature = \"shared\"));\n    }\n}\n";
+    let program = "fn main() {\n    use demo::org_example_user::{LOUD, MADE};\n    println!(\"{MADE} {LOUD} {}\", demo::org_example_sharing::SHARED);\n}\n";
+    package(
+        root,
+        "user",
+        user,
+        &[
+            (
+                "+.rs",
+                &format!("{WIRING}mod code;\npub use code::{{LOUD, MADE}};\n"),
+            ),
+            ("code.rs", code),
+            ("_user.rs", program),
+        ],
+    );
+    let code = "pub const SHARED: bool = cfg!(feature = \"shared\");\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn shares() {\n        let _ = outside::MORE;\n        assert_eq!(super::SHARED, cfg!(feature = \"loud\"));\n    }\n}\n";
+    let files = [
+        ("+.rs", "mod code;\npub use code::SHARED;\n"),
+        ("code.rs", code),
+    ];
+    package(
+        root,
+        "sharing",
+        json!({
+            "features": { "shared": [], "loud": [] },
+            "dev-dependencies": { "outside": "catalog:" },
+        }),
+        &files,
+    );
+    let gone = "#![cfg(target_os = \"none\")]\npub const GONE: u8 = 0;\n";
+    package(root, "elsewhere", json!({}), &[("+.rs", gone)]);
+    let program = json!({ "bin": [{ "name": "alone", "path": "_alone.rs" }] });
+    let files = [("_alone.rs", "fn main() {\n    println!(\"alone\");\n}\n")];
+    package(root, "alone", program, &files);
+    dir
+}
+
+#[test]
+fn the_same_code_compiles_as_one_crate_as_slices_and_as_a_crate_for_each_package() {
+    let mut expected: Option<Vec<String>> = None;
+    let mut crates = Vec::new();
+    for split in ["", r#","split":"none""#, SLICES, PACKAGES] {
+        let dir = varied();
+        let root = dir.path();
+        settings(root, split);
+        let before = sources(root);
+        generate(root);
+        assert_eq!(flatcap(root, &["generate", "--check"]).0, 0);
+        assert_eq!(findings(root), []);
+        assert_eq!(sources(root), before);
+
+        let test = ["test", "--workspace"];
+        let shown = cargo(root, &test);
+        let names: Vec<String> = passed(&shown)
+            .into_iter()
+            .map(|name| {
+                // A doc test's name has the path of its file.
+                let at = name.find("org/example").unwrap_or(0);
+                name[at..].to_string()
+            })
+            .collect();
+        assert_eq!(names.len(), 6, "{split} {shown}");
+        assert_eq!(
+            expected.get_or_insert_with(|| names.clone()),
+            &names,
+            "{split}"
+        );
+        // Nothing has changed, so nothing is compiled.
+        assert_eq!(compiled(root, &test), [""; 0], "{split}");
+        generate(root);
+        assert_eq!(compiled(root, &test), [""; 0], "{split}");
+
+        // Features reach the packages wherever they are.
+        assert_eq!(
+            cargo(root, &["run", "-p", "demo", "--bin", "user"]),
+            "4 false false\n"
+        );
+        let loud = ["run", "-p", "demo", "--features", "loud", "--bin", "user"];
+        assert_eq!(cargo(root, &loud), "4 true true\n");
+        cargo(root, &["test", "--workspace", "--features", "loud"]);
+        assert_eq!(
+            cargo(root, &["run", "-p", "demo", "--bin", "alone"]),
+            "alone\n"
+        );
+        for name in ["util", "made", "user", "frame.tick", "app"] {
+            view(root, &["test", name]);
+            view(root, &["clippy", name]);
+        }
+        let shown = view(root, &["test", "frame.tick"]);
+        assert_eq!(
+            passed(&shown),
+            ["org_example_frame_tick::step::tests::steps"]
+        );
+
+        let parts = fs::read_dir(root.join("packages/-crates"));
+        let parts = parts.into_iter().flatten().flatten();
+        let libraries: Vec<PathBuf> = parts.map(|part| part.path().join("-lib.rs")).collect();
+        crates.push(libraries.len());
+        let output = Command::new("rustfmt")
+            .args([
+                "--check",
+                "--edition",
+                "2024",
+                "packages/-lib.rs",
+                "packages/-build.rs",
+            ])
+            .args(
+                libraries
+                    .iter()
+                    .map(|file| file.with_file_name("-build.rs")),
+            )
+            .args(libraries)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let changes = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{split} {changes}");
+
+        // Back to one crate, nothing of the others is left.
+        settings(root, "");
+        generate(root);
+        assert!(!root.join("packages/-crates").exists());
+        assert!(!root.join("flatcap.lock").exists());
+    }
+    // `made` and `user` are one, because the tests of the first use the second.
+    assert_eq!(crates, [0, 0, 3, 9]);
+}
+
+#[test]
+fn a_change_compiles_only_the_crates_that_use_it() {
+    let dir = varied();
+    let root = dir.path();
+    settings(root, PACKAGES);
+    let (_, _, said) = flatcap(root, &["generate"]);
+    let circle =
+        "these use each other, so they are one crate: @-/org.example.made, @-/org.example.user";
+    assert!(said.contains(circle), "{said}");
+    let check = ["check", "-p", "demo"];
+    assert!(compiled(root, &check).len() > 5);
+    let change = |file: &str| {
+        // Cargo tells by the time of the change.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let file = format!("packages/org/example/{file}");
+        write(root, &file, &(read(root, &file) + "// Changed.\n"));
+        compiled(root, &check)
+    };
+    assert_eq!(change("frame/tick/step.rs"), ["app", "demo", "frame_tick"]);
+    assert_eq!(change("made/code.rs"), ["demo", "made"]);
+    assert_eq!(change("testing/+.rs"), ["demo", "testing"]);
+}
+
+#[test]
+fn each_crate_lists_only_what_its_packages_use() {
+    let dir = varied();
+    let root = dir.path();
+    settings(root, PACKAGES);
+    generate(root);
+    let part = |name: &str| {
+        read(
+            root,
+            &format!("packages/-crates/org_example_{name}/Cargo.toml"),
+        )
+    };
+    assert!(part("made").contains("outside = { workspace = true, optional = true }"));
+    assert!(!part("util").contains("dependencies]"), "{}", part("util"));
+    let tick: toml::Table = part("frame_tick").parse().unwrap();
+    let names = |key: &str| {
+        tick[key]
+            .as_table()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names("dependencies"),
+        ["frame_menu", "frame", "util"].map(|name| format!("package-org_example_{name}"))
+    );
+    assert_eq!(names("dev-dependencies"), ["package-org_example_testing"]);
+}
+
+#[test]
+fn slices_stay_as_they_are_saved() {
+    let dir = varied();
+    let root = dir.path();
+    settings(root, SLICES);
+    generate(root);
+    let lock = || read(root, "flatcap.lock");
+    let first = lock();
+    assert!(first.starts_with("# Generated by flatcap"), "{first}");
+    package(root, "added", uses(&["util"]), &[("+.rs", WIRING)]);
+    let (status, _, said) = flatcap(root, &["generate"]);
+    assert_eq!(status, 0, "{said}");
+    assert!(
+        said.contains("1 package is newer than the groups in flatcap.lock"),
+        "{said}"
+    );
+    assert_eq!(lock(), first);
+    assert!(cargo(root, &["test", "--workspace"]).contains("steps ... ok"));
+    let (_, _, said) = flatcap(root, &["generate", "--regroup"]);
+    assert!(!said.contains("newer"), "{said}");
+    assert!(lock().contains("org_example_added"));
+    let grouped = lock();
+    settings(root, r#","split":{"slices":2}"#);
+    generate(root);
+    assert_ne!(lock(), grouped);
+    assert!(cargo(root, &["test", "--workspace"]).contains("steps ... ok"));
+    // A file of somebody else is not flatcap's to replace.
+    write(root, "flatcap.lock", "mine");
+    let (status, _, said) = flatcap(root, &["generate"]);
+    assert_eq!(status, 1);
+    assert!(said.contains("flatcap.lock"), "{said}");
+    assert_eq!(lock(), "mine");
+}
+
+#[test]
+fn what_works_in_one_crate_only_is_explained() {
+    let dir = workspace();
+    let root = dir.path();
+    package(
+        root,
+        "testing",
+        json!({}),
+        &[("+.rs", "#![cfg(test)]\npub const EXPECTED: u32 = 42;\n")],
+    );
+    let script = "pub fn main() {\n    println!(env!(\"CARGO_MANIFEST_DIR\"));\n}\n";
+    package(
+        root,
+        "util",
+        json!({}),
+        &[
+            ("+.rs", "pub fn double(n: u32) -> u32 {\n    n * 2\n}\n"),
+            ("build.rs", script),
+        ],
+    );
+    settings(root, PACKAGES);
+    let said = problems(root);
+    assert!(
+        said.contains("testing/package.json: #![cfg(test)] hides this package"),
+        "{said}"
+    );
+    assert!(
+        said.contains("build.rs must not use env!(\"CARGO_MANIFEST_DIR\")"),
+        "{said}"
+    );
+}

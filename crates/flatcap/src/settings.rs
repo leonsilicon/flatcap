@@ -29,6 +29,20 @@ pub struct SharedCrate {
     /// Attributes of the whole crate, without the `#![…]`, such as `recursion_limit = "512"`.
     #[serde(default)]
     pub attributes: Vec<String>,
+    #[serde(default)]
+    pub split: Split,
+}
+
+/// How many crates Cargo compiles the packages as (README, "Several crates").
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Split {
+    #[default]
+    None,
+    /// One for each package.
+    Packages,
+    /// At most this many, with packages that belong together in one.
+    Slices(usize),
 }
 
 /// The configuration: the `flatcap` field of the root package.json, or `--settings`.

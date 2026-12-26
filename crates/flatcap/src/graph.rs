@@ -126,9 +126,17 @@ fn cycles_through(
         .collect()
 }
 
-/// The groups of two or more nodes that all reach each other (Tarjan's algorithm, without recursion),
-/// each sorted.
+/// The groups of two or more nodes that all reach each other, each sorted.
 pub(crate) fn cyclic_groups(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut groups = components(edges);
+    groups.retain(|group| group.len() > 1);
+    groups.sort();
+    groups
+}
+
+/// The groups of nodes that all reach each other (Tarjan's algorithm, without recursion), each sorted and after the
+/// groups that it reaches. A node that reaches itself through no other is a group of its own.
+pub(crate) fn components(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     const UNSEEN: usize = usize::MAX;
     let mut order = vec![UNSEEN; edges.len()];
     let mut low = vec![0; edges.len()];
@@ -169,14 +177,11 @@ pub(crate) fn cyclic_groups(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
                 for member in &group {
                     open[*member] = false;
                 }
-                if group.len() > 1 {
-                    group.sort_unstable();
-                    groups.push(group);
-                }
+                group.sort_unstable();
+                groups.push(group);
             }
         }
     }
-    groups.sort();
     groups
 }
 

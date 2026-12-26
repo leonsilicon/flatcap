@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use flatcap::{
     check, crates, fix, list_files, paths, resolve,
-    settings::{Config, Settings},
+    settings::{Config, Settings, Split},
     Report, Request, Rules,
 };
 use ignore::overrides::OverrideBuilder;
@@ -45,6 +45,9 @@ struct GenerateArgs {
     /// Write nothing; exit with 1 if a generated file is missing or out of date.
     #[arg(long)]
     check: bool,
+    /// Group the packages into slices again, and save that in flatcap.lock.
+    #[arg(long)]
+    regroup: bool,
     /// Configuration as a JSON object, or `@path/to/config.json`, in place of the `flatcap` field of the
     /// root package.json.
     #[arg(long)]
@@ -151,9 +154,13 @@ fn thread_pool() -> Result<rayon::ThreadPool, String> {
 }
 
 /// What the packages ask for, or nothing after saying why it cannot be generated.
-fn generated_plan(settings: &Settings, cwd: &Path) -> Result<Option<crates::Plan>, String> {
+fn generated_plan(
+    settings: &Settings,
+    cwd: &Path,
+    regroup: bool,
+) -> Result<Option<crates::Plan>, String> {
     let plan = thread_pool()?
-        .install(|| crates::plan_workspace(settings, cwd))
+        .install(|| crates::plan_workspace(settings, cwd, regroup))
         .ok_or("set crate in the flatcap field of package.json, such as { \"name\": \"app\" }")?;
     if plan.problems.is_empty() {
         return Ok(Some(plan));
@@ -172,7 +179,7 @@ fn generated_plan(settings: &Settings, cwd: &Path) -> Result<Option<crates::Plan
 fn generate(args: &GenerateArgs) -> Result<ExitCode, String> {
     let cwd = working_directory(args.cwd.as_deref())?;
     let settings = load_config(args.settings.as_deref(), &cwd)?.settings;
-    let Some(plan) = generated_plan(&settings, &cwd)? else {
+    let Some(plan) = generated_plan(&settings, &cwd, args.regroup)? else {
         return Ok(ExitCode::from(1));
     };
     let shown = |path: &Path| paths::relative(&cwd, path);
@@ -193,11 +200,37 @@ fn generate(args: &GenerateArgs) -> Result<ExitCode, String> {
     let changed = plan
         .write()
         .map_err(|error| format!("cannot write the generated files: {error}"))?;
+    let parts = match plan.parts.len() {
+        0 => String::new(),
+        count => format!(", as {count} crates"),
+    };
     eprintln!(
-        "flatcap: {} packages in the crate {}; {changed} files changed",
+        "flatcap: {} packages in the crate {}{parts}; {changed} files changed",
         plan.packages.len(),
         plan.crate_name
     );
+    if settings
+        .shared_crate
+        .is_some_and(|c| c.split == Split::Packages)
+    {
+        for part in plan.parts.iter().filter(|part| part.packages.len() > 1) {
+            let names = part.packages.iter().map(|at| plan.packages[*at].name());
+            let names: Vec<&str> = names.collect();
+            eprintln!(
+                "flatcap: these use each other, so they are one crate: {}",
+                names.join(", ")
+            );
+        }
+    }
+    if plan.ungrouped > 0 {
+        let packages = match plan.ungrouped {
+            1 => "1 package is".to_string(),
+            count => format!("{count} packages are"),
+        };
+        eprintln!(
+            "flatcap: {packages} newer than the groups in flatcap.lock, which --regroup makes again"
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 

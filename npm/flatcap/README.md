@@ -225,9 +225,10 @@ one package wants its default features, all have them; other features are on onl
 | `-build.rs`                   | Runs the `build.rs` of each package that has one.                                   |
 | `-packages.rs` in a package   | The `use` lines for the packages it lists.                                          |
 | `-apps/`                      | What crates outside `packagesDir` depend on.                                        |
+| `-crates/`                    | With `split`, the crates that the packages are split into.                          |
 
 Tools that work with one package at a time find them in the crate's `[package.metadata.flatcap]`, which `cargo metadata`
-prints: for each module, its package's `name`, `path` and own `metadata`.
+prints: for each module, its package's `name`, `path` and own `metadata`, and with `split` the `crate` it is in.
 
 **Naming packages.** Rust files name another package as `super::<its crate name>`, wherever it is. The entry file takes
 in the `use` lines behind that name:
@@ -301,9 +302,45 @@ It generates first. `test` runs only the tests of the packages you name, or thos
 follows `--` goes to Cargo: `--test` takes the name that `package.json` gives a test, and paths are relative to your
 folder, which is also where `run` starts a program. With `--quiet`, flatcap prints nothing of its own.
 
+**Several crates.** Rust compiles a crate as a whole, so a change to one package compiles them all again. `split` has
+Cargo compile them as several crates instead, and then only those with a changed package, and those that use them:
+
+```json
+{ "flatcap": { "crate": { "name": "demo", "split": { "slices": 40 } } } }
+```
+
+| `split`            | What Cargo compiles                                                                                 |
+| ------------------ | --------------------------------------------------------------------------------------------------- |
+| `"none"`           | One crate. This is the default.                                                                     |
+| `{ "slices": 40 }` | At most that many crates of about the same size, with packages that belong together in one.         |
+| `"packages"`       | A crate for each package. Those that use each other, in their tests too, are one, and `generate` names them. |
+
+The code is the same for each, so switching takes only the setting and `flatcap generate`. The crate `demo` keeps its name
+and its features, re-exports the others, and has the programs and the tests in `__tests__/`. Doc tests, `module_path!` and
+the names in logs do not change either. More crates mean less to compile after a change, and more work for Cargo in each
+build, so measure what is best for your project. `Cargo.lock` lists them all.
+
+With slices, `generate` saves which package is in which slice in `flatcap.lock`, beside the root `Cargo.toml`. Commit it.
+The groups then stay as they are, and a new package does not have the others compiled again: it goes into the first slice
+that uses it, or else into the last. When enough has changed, `flatcap generate --regroup` groups all packages again, as a
+new number of slices does.
+
+Some things that one crate allows do not work in several, and `generate` or the compiler says so:
+
+- A package with `#![cfg(test)]` is not there for the tests of another crate. The same goes for a `#[cfg(test)]` item:
+  give it a feature instead.
+- An `impl` for a type has to be in the crate of the type or of the trait.
+- A package can check only the features that it declares, not those of others.
+- `#[non_exhaustive]` counts between crates.
+- A `build.rs` cannot use `env!("CARGO_MANIFEST_DIR")`. If its package has programs or tests, it runs twice.
+
+`flatcap cargo` picks the right crates. With Cargo itself, `check`, `clippy` and `test` take `--workspace`. Builds take
+`--package demo` or, in the root `Cargo.toml`, `default-members = ["packages", "apps/*/crates/*"]`: the libraries all have
+the same name, and `cargo build --workspace` warns about that.
+
 **Too little memory.** The compiler holds the whole crate in memory. Where that does not fit, such as on a small CI
-machine, [`cargo knife`](https://github.com/leonsilicon/cargo-knife) compiles it in slices, one after the other. It takes
-any Cargo command:
+machine, use `split`, or [`cargo knife`](https://github.com/leonsilicon/cargo-knife) which compiles one crate in slices, one after the other. It
+takes any Cargo command:
 
 ```sh
 cargo install cargo-knife
@@ -338,6 +375,7 @@ ignore them:
 | Option                       | Meaning                                                                                      |
 | ---------------------------- | -------------------------------------------------------------------------------------------- |
 | `--check`                    | Write nothing. List the generated files that are missing or out of date, and exit with 1 if there are any. |
+| `--regroup`                  | Group the packages into slices again, and save that in `flatcap.lock`.                       |
 | `--settings`, `--cwd`        | As for `flatcap check`.                                                                      |
 
 **Features and platforms.** A feature that packages declare is one of the crate, by its own name: packages that declare

@@ -26,6 +26,7 @@ mod resolve_scan;
 pub mod rules;
 pub mod rust;
 pub mod settings;
+pub mod slices;
 pub mod switches;
 mod tracked;
 pub mod workspace;
