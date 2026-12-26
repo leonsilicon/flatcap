@@ -1674,7 +1674,7 @@ impl Planner<'_> {
                     if *table == Table::Dev && *key == self.plan.crate_name {
                         let mut spec = spec.clone();
                         let asked = spec.get_mut("features")?.as_array_mut()?;
-                        asked.retain(|name| name.as_str().is_some_and(&has));
+                        asked.retain(|name| name.as_str().is_some_and(has));
                         return (!asked.is_empty()).then(|| (part.name.clone(), spec));
                     }
                     let listed = listed.contains(&(*table, key.as_str()));
