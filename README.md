@@ -79,8 +79,8 @@ See [`npm/flatcap/README.md`](./npm/flatcap/README.md) for its configuration and
 - **Testing:** `npm test` builds the release binary and runs the Rust tests and the rule suite in `tests/`, which
   checks fixture workspaces with the binary (`FLATCAP_BINARY` selects another one).
 - **Releasing:** bump the version in `crates/flatcap/Cargo.toml` and all three `npm/flatcap*/package.json` files (and
-  the launcher's `optionalDependencies`) in a commit on `main`, then `npm run release`
-  (`git push origin main:production`). The Release workflow builds and tests the binaries on macOS arm64 and Linux
+  the launcher's `optionalDependencies`) in a commit on `trunk`, then `npm run release`
+  (`git push origin trunk:production`). The Release workflow builds and tests the binaries on macOS arm64 and Linux
   x64, publishes the platform packages and then the launcher with trusted publishing, and tags `flatcap@<version>`.
 - **New packages:** npm can only trust a workflow for a package that exists, so a new package needs
   `node scripts/bootstrap-npm-packages.mjs` once (logged in to npm) to publish a 0.0.0 placeholder and register the

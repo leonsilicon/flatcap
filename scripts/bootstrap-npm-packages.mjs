@@ -4,7 +4,7 @@
 // npm only lets you configure a trusted publisher for a package that already exists, and the Release
 // workflow publishes through trusted publishing only. So for each new package this publishes a 0.0.0
 // placeholder, then registers .github/workflows/release.yml of leonsilicon/flatcap as its trusted
-// publisher. Afterwards `git push origin main:production` publishes the real versions.
+// publisher. Afterwards `git push origin trunk:production` publishes the real versions.
 //
 //   node scripts/bootstrap-npm-packages.mjs
 //   DRY_RUN=1 node scripts/bootstrap-npm-packages.mjs   # print the commands, change nothing
@@ -80,5 +80,5 @@ if (failures.length) {
   console.error(`\nFailed: ${failures.join(", ")}. Fix the error above and run the script again.`);
   process.exitCode = 1;
 } else {
-  console.log(dryRun ? "\nDry run: nothing was published or changed." : "\nDone. Push main to production to publish the real versions.");
+  console.log(dryRun ? "\nDry run: nothing was published or changed." : "\nDone. Push trunk to production to publish the real versions.");
 }

@@ -1,9 +1,9 @@
 name: Release
 
 # Publishes flatcap and its platform packages (flatcap-darwin-arm64, flatcap-linux-x64-gnu) to npm through
-# trusted publishing (OIDC, no token) when main is pushed to production. Bump the version in
+# trusted publishing (OIDC, no token) when trunk is pushed to production. Bump the version in
 # crates/flatcap/Cargo.toml and all three npm/flatcap*/package.json (and the launcher's optionalDependencies)
-# on main, then `git push origin main:production`. A version that is already on npm is skipped. Each package
+# on trunk, then `git push origin trunk:production`. A version that is already on npm is skipped. Each package
 # needs a trusted publisher for this workflow file (see scripts/bootstrap-npm-packages.mjs).
 on:
   push:
@@ -120,11 +120,11 @@ jobs:
         with:
           node-version: '26'
 
-      - name: Require commit on main
+      - name: Require commit on trunk
         run: |
-          git fetch origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::Release commit $GITHUB_SHA is not contained in origin/main."
+          git fetch origin trunk
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/trunk; then
+            echo "::error::Release commit $GITHUB_SHA is not contained in origin/trunk."
             exit 1
           fi
 
