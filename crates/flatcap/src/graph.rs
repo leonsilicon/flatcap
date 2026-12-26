@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The fields whose packages a package needs to run. A cycle through `devDependencies` is a package
-/// and its tests' helpers, which nothing has to load in order.
+/// and its tests' helpers, which nothing has to load in order. Rust's `dev-dependencies` do count: unit tests are
+/// part of the package's own crate, so with such a cycle the packages cannot be crates of their own.
 const RUNTIME_FIELDS: [&str; 3] = ["dependencies", "peerDependencies", "optionalDependencies"];
 const CARGO_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
@@ -25,16 +26,69 @@ pub const RULES: [&str; 2] = [CYCLES, PUBLIC];
 
 /// Packages that depend on each other, each cycle at one package's package.json.
 pub fn dependency_cycles(root: &Root, packages: &[Arc<PackageInfo>]) -> Vec<Finding> {
-    let mut findings = cycles_through(root, packages, |manifest| {
+    let mut findings: Vec<Finding> = cycles_through(root, packages, |manifest| {
         dependency_names(manifest, &RUNTIME_FIELDS).collect()
-    });
+    })
+    .into_iter()
+    .map(|cycle| cycle.finding(root, packages, SHARE))
+    .collect();
     if root.settings.shared_crate.is_some() {
         // Rust and TypeScript are loaded apart, so a cycle needs both of its directions in one of them.
-        findings.extend(cycles_through(root, packages, |manifest| {
+        let code = cycles_through(root, packages, |manifest| {
             cargo_dependency_names(manifest, false)
-        }));
+        });
+        let tests = cycles_through(root, packages, |manifest| {
+            cargo_dependency_names(manifest, true)
+        });
+        // A cycle in the code is also one with the tests, and is reported once.
+        let tests = tests.iter().filter(|cycle| {
+            !code
+                .iter()
+                .any(|other| cycle.group.contains(&other.group[0]))
+        });
+        findings.extend(tests.map(|cycle| cycle.finding(root, packages, MOVE_TESTS)));
+        findings.extend(
+            code.iter()
+                .map(|cycle| cycle.finding(root, packages, SHARE)),
+        );
     }
     findings
+}
+
+const SHARE: &str = "Move what they share into a package of its own, or merge them.";
+const MOVE_TESTS: &str = "Only their tests close the cycle, through dev-dependencies: move those tests to the package that uses the others, or what they need into a package that uses none of these.";
+
+/// Packages that all reach each other, and the shortest cycle among them.
+struct Cycle {
+    group: Vec<usize>,
+    shortest: Vec<usize>,
+}
+
+impl Cycle {
+    fn finding(&self, root: &Root, packages: &[Arc<PackageInfo>], advice: &str) -> Finding {
+        let path = self
+            .shortest
+            .iter()
+            .chain(self.shortest.first())
+            .map(|index| packages[*index].name.as_deref().unwrap_or("null"))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        let message = if self.group.len() == self.shortest.len() {
+            format!("these packages depend on each other: {path}. {advice}")
+        } else {
+            format!(
+                "{} packages depend on each other in cycles; the shortest is {path}. {advice}",
+                self.group.len()
+            )
+        };
+        finding(
+            root,
+            CYCLES,
+            "dependencyCycle",
+            &packages[self.shortest[0]],
+            message,
+        )
+    }
 }
 
 fn finding(
@@ -79,7 +133,7 @@ fn cycles_through(
     root: &Root,
     packages: &[Arc<PackageInfo>],
     listed_in: impl Fn(&Value) -> Vec<&str>,
-) -> Vec<Finding> {
+) -> Vec<Cycle> {
     let by_name = names(packages);
     let allowed: Vec<bool> = packages
         .iter()
@@ -106,22 +160,10 @@ fn cycles_through(
         })
         .collect();
     cyclic_groups(&edges)
-        .iter()
-        .map(|group| {
-            let cycle = shortest_cycle(&edges, group);
-            let name = |index: usize| packages[index].name.as_deref().unwrap_or("null");
-            let path = cycle
-                .iter()
-                .chain(cycle.first())
-                .map(|index| name(*index))
-                .collect::<Vec<_>>()
-                .join(" -> ");
-            let message = if group.len() == cycle.len() {
-                format!("these packages depend on each other: {path}. Move what they share into a package of its own, or merge them.")
-            } else {
-                format!("{} packages depend on each other in cycles; the shortest is {path}. Move what they share into a package of its own, or merge them.", group.len())
-            };
-            finding(root, CYCLES, "dependencyCycle", &packages[cycle[0]], message)
+        .into_iter()
+        .map(|group| Cycle {
+            shortest: shortest_cycle(&edges, &group),
+            group,
         })
         .collect()
 }

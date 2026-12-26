@@ -1172,6 +1172,43 @@ test("no-dependency-cycles ignores devDependencies, which tests use both ways", 
   });
   assert.deepEqual(await repo.messages("no-dependency-cycles"), []);
 });
+test("no-dependency-cycles reports Rust packages whose tests use each other", async () => {
+  const list = (names) => Object.fromEntries(names.map((name) => [`@-/${name}`, "workspace:*"]));
+  const rust = (location, dependencies, tests = {}) => ({
+    [`packages/${location}/package.json`]: JSON.stringify({
+      ...JSON.parse(manifest(location, [])),
+      cargo: { dependencies: list(dependencies), ...tests },
+    }),
+  });
+  const files = {
+    // a's tests use helper, which uses a.
+    ...rust("org/a", [], { "dev-dependencies": list(["org.helper"]) }),
+    ...rust("org/helper", ["org.a"]),
+    // The same on one platform only.
+    ...rust("org/b", [], { target: { "cfg(unix)": { "dev-dependencies": list(["org.c"]) } } }),
+    ...rust("org/c", ["org.b"]),
+    // A cycle in the code, which their tests are also in.
+    ...rust("org/x", ["org.y"], { "dev-dependencies": list(["org.y"]) }),
+    ...rust("org/y", ["org.x"]),
+    // Tests that use a package which does not use theirs.
+    ...rust("org/user", ["org.a"], { "dev-dependencies": list(["org.c"]) }),
+  };
+  const repo = graphRepo("graph-rust-test-cycles", {}, { crate: { name: "demo" } }, files);
+  const messages = await repo.messages("no-dependency-cycles");
+  const shown = messages.map((m) => m.message).sort();
+  assert.equal(shown.length, 3, shown.join("\n"));
+  assert.match(shown[0], /@-\/org\.a -> @-\/org\.helper -> @-\/org\.a\. Only their tests close the cycle/);
+  assert.match(shown[1], /@-\/org\.b -> @-\/org\.c -> @-\/org\.b\. Only their tests close the cycle/);
+  assert.match(shown[2], /@-\/org\.x -> @-\/org\.y -> @-\/org\.x\. Move what they share/);
+
+  const allowed = graphRepo(
+    "graph-rust-test-cycles-allowed",
+    {},
+    { crate: { name: "demo" }, allowDependencyCycles: ["org/a", "org/b", "org/x"] },
+    files,
+  );
+  assert.deepEqual(await allowed.messages("no-dependency-cycles"), []);
+});
 test("no-needlessly-public-packages reports packages only their parent uses", async () => {
   const packages = {
     "org/app": ["org.app.only", "org.app.shared", "org.app._marked", "org.app.tree"],

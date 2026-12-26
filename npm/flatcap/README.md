@@ -124,8 +124,10 @@ list those packages in `publicPackages`. A package with no dependents is not rep
 
 `no-dependency-cycles` reports each group of packages that reach each other through `dependencies`, `peerDependencies`
 or `optionalDependencies` once, with its shortest cycle. `devDependencies` are left out, and Cargo already rejects cycles
-between crates. With `crate`, `cargo` dependencies are checked too, apart from the npm ones. Both rules check the
-whole workspace, so they run when the workspace root is checked.
+between crates. With `crate`, `cargo` dependencies are checked too, apart from the npm ones, and so are their
+`dev-dependencies`: unit tests are in the crate of their package, so packages whose tests use each other cannot be crates
+of their own. Move such a test to the package that uses the others. Both rules check the whole workspace, so they run when
+the workspace root is checked.
 
 Import checks cover static imports, re-exports, dynamic string imports (including constant templates), `require`,
 `require.resolve`, TypeScript import types, and import-equals. They follow `#` aliases, check declared dependencies,
