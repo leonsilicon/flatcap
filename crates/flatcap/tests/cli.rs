@@ -128,6 +128,43 @@ fn suppression_comments_and_ignore_patterns_apply() {
 }
 
 #[test]
+fn ignore_patterns_leave_out_manifests() {
+    let dir = workspace();
+    let root = dir.path();
+    // A copy of somebody's package, and a wrong package that no pattern covers.
+    let copied = "packages/org/example/app/fixtures/copied/package.json";
+    write(root, copied, r#"{"name":"copied"}"#);
+    let wrong = "packages/org/example/wrong/package.json";
+    write(root, wrong, r#"{"name":"wrong"}"#);
+    let manifests = |extra: &[&str]| -> Vec<String> {
+        let (_, findings) = run(root, extra);
+        let findings = findings.as_array().unwrap().iter();
+        findings
+            .filter(|f| f["ruleId"] == "flatcap/package-manifest")
+            .map(|f| f["file"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let reported = |files: &[String], file: &str| files.iter().any(|f| f.ends_with(file));
+
+    let all = manifests(&[]);
+    assert!(reported(&all, copied) && reported(&all, wrong), "{all:?}");
+    for pattern in [
+        "packages/org/example/app/fixtures/**",
+        "fixtures/",
+        "**/copied/package.json",
+    ] {
+        // The whole workspace, and one directory of it.
+        for path in [".", "packages/org"] {
+            let left = manifests(&["--ignore-pattern", pattern, path]);
+            assert!(!reported(&left, copied), "{pattern} {path}: {left:?}");
+            assert!(reported(&left, wrong), "{pattern} {path}: {left:?}");
+        }
+    }
+    let settings = r#"{"ignorePatterns":["fixtures/"]}"#;
+    assert!(!reported(&manifests(&["--settings", settings]), copied));
+}
+
+#[test]
 fn the_root_package_json_configures_the_check() {
     let dir = workspace();
     let root = dir.path();

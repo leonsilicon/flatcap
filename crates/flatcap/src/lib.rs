@@ -172,6 +172,18 @@ pub struct Request {
     pub rust: resolve::Options,
 }
 
+impl Request {
+    /// Whether a pattern leaves out this file or, as in `.gitignore`, a directory that it is in.
+    fn excludes(&self, file: &Path) -> bool {
+        self.excluded.matched(file, false).is_ignore()
+            || file
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| *dir != self.cwd && paths::inside(&self.cwd, dir))
+                .any(|dir| self.excluded.matched(dir, true).is_ignore())
+    }
+}
+
 #[derive(Default)]
 pub struct Report {
     /// Sorted by file and position.
@@ -516,13 +528,13 @@ fn check_packages(
         rust::collect_scan(root)
     });
     let Some(all) = &scan else {
-        return check_manifests(root, packages, None, whole);
+        return check_manifests(request, root, packages, None, whole);
     };
     let ((mut findings, cycles), (public, generated)) = rayon::join(
         || {
             rayon::join(
                 || match manifests {
-                    true => check_manifests(root, packages, scan.as_ref(), whole),
+                    true => check_manifests(request, root, packages, scan.as_ref(), whole),
                     false => Vec::new(),
                 },
                 || match cycles {
@@ -540,7 +552,7 @@ fn check_packages(
                 || match generated {
                     true => modules::check(root, &all.packages, |file| {
                         request.paths.iter().any(|path| paths::inside(path, file))
-                            && !request.excluded.matched(file, false).is_ignore()
+                            && !request.excludes(file)
                     }),
                     false => Vec::new(),
                 },
@@ -553,7 +565,10 @@ fn check_packages(
     findings
 }
 
+/// The problems of the packages' manifests. One that a pattern leaves out is not reported, but counts for the others:
+/// its name is taken.
 fn check_manifests(
+    request: &Request,
     root: &Root,
     mut packages: Vec<Arc<PackageInfo>>,
     scan: Option<&Scan>,
@@ -577,7 +592,9 @@ fn check_manifests(
         }
     }
     let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
-    packages.retain(|info| seen.insert(info.dir.clone()));
+    packages.retain(|info| {
+        seen.insert(info.dir.clone()) && !request.excludes(&info.dir.join("package.json"))
+    });
     let problems: Vec<Finding> = packages
         .par_iter()
         .filter_map(|info| {

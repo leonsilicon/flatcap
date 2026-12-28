@@ -34,7 +34,7 @@ Run it from a task, a Git hook or CI; in a Vite+ workspace, add it to the task t
 
 | Key                      | Default                       | Meaning                                                                                  |
 | ------------------------ | ----------------------------- | ---------------------------------------------------------------------------------------- |
-| `ignorePatterns`         | `[]`                          | Gitignore-style patterns of files to skip. `.gitignore` is always honoured.               |
+| `ignorePatterns`         | `[]`                          | Gitignore-style patterns of files to skip, package manifests included. `.gitignore` is always honoured. |
 | `rootDir`                | discovered from each file     | The workspace root.                                                                      |
 | `packagesDir`            | `"packages"`                  | Where packages live, relative to `rootDir`.                                              |
 | `scope`                  | `"@-"`                        | The npm scope of package names.                                                          |
@@ -62,7 +62,7 @@ Run it from a task, a Git hook or CI; in a Vite+ workspace, add it to the task t
 | `--cwd <dir>`                | Directory whose `package.json` configures the check, and that relative paths resolve against. |
 | `--format text \| json`      | Output format. JSON findings carry `file`, `ruleId`, `messageId`, `message`, 1-based `line`/`column` (UTF-16 columns), `endLine`, `endColumn`, and byte offsets `start`/`end`. |
 | `--rule <name>`              | Report only this rule, with or without `flatcap/`. Repeatable. `rust-resolve` selects the four Rust name-resolution rules, and then no JavaScript or TypeScript is read. |
-| `--target <triple \| host>`   | For the Rust name-resolution rules, leave out code that only other platforms compile.        |
+| `--target <triple \| host>`   | For the Rust name-resolution rules, leave out code that only other platforms compile. Knows Android, Linux, macOS, iOS, Windows and WebAssembly, such as `wasm32-unknown-unknown`. |
 | `--no-tests`                 | For the Rust name-resolution rules, leave out test, bench and example targets and `#[cfg(test)]` code. |
 | `--fix`                      | Make every edit that settles a finding without changing what the code does, then report what is left ([Fixing Rust code](#fixing-rust-code)). |
 | `--list-files`               | Print the files that would be checked and exit.                                              |
@@ -91,7 +91,7 @@ Findings in code are suppressed with `// oxlint-disable…` or `// eslint-disabl
 | `flatcap/no-needlessly-public-packages`      | A package that only its parent's tree uses is marked `_`.                               |
 | `flatcap/no-dependency-cycles`               | Packages do not depend on each other in a cycle.                                        |
 | `flatcap/no-workspace-import-bypass`         | Imports go through a package's public exports, never past its boundary.             |
-| `flatcap/no-undeclared-dependencies`         | Every imported package is a declared dependency.                                        |
+| `flatcap/no-undeclared-dependencies`         | Every imported package is a declared dependency. Node's modules and Bun's (`bun:ffi`, `bun:jsc`, `bun:sqlite`, `bun:test`) need none. |
 | `flatcap/no-unresolved-imports`              | `#` imports and package subpaths resolve.                                               |
 | `flatcap/no-export-from-private-file`        | Underscore script files export nothing.                                                 |
 | `flatcap/public-entrypoints`                 | `+` entrypoints only re-export `#imports`.                                              |

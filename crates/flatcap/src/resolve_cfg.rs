@@ -44,8 +44,14 @@ impl From<bool> for Truth {
 pub struct Platform {
     os: &'static str,
     arch: &'static str,
-    family: &'static str,
+    /// `target_family`, which can have several values.
+    families: &'static [&'static str],
 }
+
+const UNIX: &[&str] = &["unix"];
+const WINDOWS: &[&str] = &["windows"];
+const WASM: &[&str] = &["wasm"];
+const UNIX_AND_WASM: &[&str] = &["unix", "wasm"];
 
 impl Platform {
     pub fn of_triple(triple: &str) -> Option<Platform> {
@@ -55,31 +61,43 @@ impl Platform {
             "x86_64" => "x86_64",
             "i686" | "i586" => "x86",
             "armv7" | "armv7a" | "thumbv7neon" | "arm" => "arm",
+            "wasm32" | "wasm32v1" => "wasm32",
+            "wasm64" => "wasm64",
             _ => return None,
         };
-        let (os, family) = if rest.contains("android") {
-            ("android", "unix")
+        let (os, families) = if arch.starts_with("wasm") {
+            // `wasm32-unknown-unknown` is a page or any other host: rustc calls its system `unknown`.
+            match rest {
+                "unknown-unknown" => ("unknown", WASM),
+                "none" => ("none", WASM),
+                _ if rest.starts_with("wasi") => ("wasi", WASM),
+                _ if rest.contains("emscripten") => ("emscripten", UNIX_AND_WASM),
+                _ if rest.contains("linux") => ("linux", UNIX_AND_WASM),
+                _ => return None,
+            }
+        } else if rest.contains("android") {
+            ("android", UNIX)
         } else if rest.contains("linux") {
-            ("linux", "unix")
+            ("linux", UNIX)
         } else if rest.contains("apple-darwin") {
-            ("macos", "unix")
+            ("macos", UNIX)
         } else if rest.contains("apple-ios") {
-            ("ios", "unix")
+            ("ios", UNIX)
         } else if rest.contains("windows") {
-            ("windows", "windows")
+            ("windows", WINDOWS)
         } else {
             return None;
         };
-        Some(Platform { os, arch, family })
+        Some(Platform { os, arch, families })
     }
 
     pub fn host() -> Option<Platform> {
         let os = [
-            ("android", "unix"),
-            ("linux", "unix"),
-            ("macos", "unix"),
-            ("ios", "unix"),
-            ("windows", "windows"),
+            ("android", UNIX),
+            ("linux", UNIX),
+            ("macos", UNIX),
+            ("ios", UNIX),
+            ("windows", WINDOWS),
         ]
         .into_iter()
         .find(|(os, _)| *os == std::env::consts::OS)?;
@@ -89,7 +107,7 @@ impl Platform {
         Some(Platform {
             os: os.0,
             arch,
-            family: os.1,
+            families: os.1,
         })
     }
 }
@@ -169,7 +187,7 @@ fn eval(meta: &Meta, env: Env, test: bool) -> Truth {
         Meta::Path(_) => match name.as_str() {
             "test" => test.into(),
             family @ ("unix" | "windows") => match env.platform {
-                Some(platform) => (platform.family == family).into(),
+                Some(platform) => platform.families.contains(&family).into(),
                 None => Truth::Maybe,
             },
             "true" => Truth::True,
@@ -195,8 +213,8 @@ fn eval(meta: &Meta, env: Env, test: bool) -> Truth {
                 key => match (key, env.platform) {
                     ("target_os", Some(platform)) => (platform.os == value).into(),
                     ("target_arch", Some(platform)) => (platform.arch == value).into(),
-                    ("target_family", Some(platform)) if value != "wasm" => {
-                        (platform.family == value).into()
+                    ("target_family", Some(platform)) => {
+                        platform.families.contains(&value.as_str()).into()
                     }
                     _ if KNOWN_KEYS.contains(&key) => Truth::Maybe,
                     _ => Truth::False,

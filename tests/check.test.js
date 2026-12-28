@@ -351,13 +351,19 @@ test("dependency declarations include peers, optional, dev and self; builtins ne
   });
   await expect(
     "no-undeclared-dependencies",
-    `import "one"; import "two/subpath"; import "three"; import "four"; import "node:fs"; import "fs"; import "bun:test"; import "${deps.name}";`,
+    `import "one"; import "two/subpath"; import "three"; import "four"; import "node:fs"; import "fs"; import "bun:test"; import "bun:ffi"; import "bun:jsc"; import "bun:sqlite"; import "${deps.name}";`,
     [],
     deps.file(),
   );
   await expect(
     "no-undeclared-dependencies",
     'import "missing/subpath";',
+    ["undeclaredDependency"],
+    deps.file(),
+  );
+  await expect(
+    "no-undeclared-dependencies",
+    'import "bun:nothing";',
     ["undeclaredDependency"],
     deps.file(),
   );

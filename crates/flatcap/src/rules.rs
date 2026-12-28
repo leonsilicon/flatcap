@@ -51,9 +51,14 @@ impl Reporter {
 
 const NODE_BUILTINS: &[&str] = include!("builtins.in");
 const SCHEME_ONLY_BUILTINS: [&str; 5] = ["test", "sqlite", "sea", "test/reporters", "ffi"];
+/// Bun's own modules. `bun` itself is left out: it is also a package on npm.
+const BUN_BUILTINS: [&str; 4] = ["ffi", "jsc", "sqlite", "test"];
 
-/// `module.isBuiltin(specifier)`.
+/// Whether the runtime has the module itself: `module.isBuiltin(specifier)` in Node, and Bun's `bun:` modules.
 fn is_builtin(specifier: &str) -> bool {
+    if let Some(rest) = specifier.strip_prefix("bun:") {
+        return BUN_BUILTINS.contains(&rest);
+    }
     match specifier.strip_prefix("node:") {
         Some(rest) => {
             NODE_BUILTINS.binary_search(&rest).is_ok() || SCHEME_ONLY_BUILTINS.contains(&rest)
@@ -230,8 +235,7 @@ fn specifier_rules(file: &Source, facts: &Facts, r: &mut Reporter) {
             || relative_specifier(specifier)
             || specifier.starts_with('#')
             || specifier.starts_with('/')
-            || is_builtin(specifier)
-            || specifier == "bun:test")
+            || is_builtin(specifier))
         {
             let name = package_name(specifier);
             if owner.name.as_deref() != Some(name) && !dependency_declared(owner, name) {
@@ -603,10 +607,28 @@ mod tests {
     #[test]
     fn builtins() {
         assert!(NODE_BUILTINS.is_sorted());
-        for name in ["fs", "node:fs", "fs/promises", "node:test", "zlib"] {
+        for name in [
+            "fs",
+            "node:fs",
+            "fs/promises",
+            "node:test",
+            "zlib",
+            "bun:ffi",
+            "bun:jsc",
+            "bun:sqlite",
+            "bun:test",
+        ] {
             assert!(is_builtin(name), "{name}");
         }
-        for name in ["test", "sqlite", "node:nothing", "lodash"] {
+        for name in [
+            "test",
+            "sqlite",
+            "node:nothing",
+            "lodash",
+            "bun",
+            "bun:nothing",
+            "bun:fs",
+        ] {
             assert!(!is_builtin(name), "{name}");
         }
     }

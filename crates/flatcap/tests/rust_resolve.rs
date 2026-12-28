@@ -1373,6 +1373,39 @@ mod what_a_build_compiles {
     }
 
     #[test]
+    fn code_for_webassembly() {
+        let on = |predicate: &str, target: &str| {
+            let source = format!("#[cfg({predicate})] use serde::Serialize;");
+            count(&source, &["--target", target])
+        };
+        let page = "wasm32-unknown-unknown";
+        for predicate in [
+            r#"target_arch = "wasm32""#,
+            r#"target_family = "wasm""#,
+            r#"target_os = "unknown""#,
+            "not(unix)",
+        ] {
+            assert_eq!(on(predicate, page), 1, "{predicate}");
+        }
+        for predicate in [
+            r#"not(target_arch = "wasm32")"#,
+            r#"not(target_family = "wasm")"#,
+            r#"target_os = "macos""#,
+            "unix",
+            "windows",
+        ] {
+            assert_eq!(on(predicate, page), 0, "{predicate}");
+        }
+        assert_eq!(on(r#"target_os = "wasi""#, "wasm32-wasip1"), 1);
+        assert_eq!(on("unix", "wasm32-wasip1"), 0);
+        // Emscripten is of both families.
+        for predicate in ["unix", r#"target_family = "wasm""#] {
+            assert_eq!(on(predicate, "wasm32-unknown-emscripten"), 1, "{predicate}");
+        }
+        assert_eq!(on(r#"target_family = "wasm""#, "aarch64-linux-android"), 0);
+    }
+
+    #[test]
     fn predicates_a_triple_does_not_decide() {
         let source = "#[cfg(target_env = \"musl\")] use serde::Serialize;";
         assert_eq!(count(source, &["--target", "x86_64-unknown-linux-gnu"]), 1);
