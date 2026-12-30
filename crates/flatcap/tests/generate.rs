@@ -2639,7 +2639,8 @@ fn the_same_code_compiles_as_one_crate_as_slices_and_as_a_crate_for_each_package
             .args(
                 libraries
                     .iter()
-                    .map(|file| file.with_file_name("-build.rs")),
+                    .map(|file| file.with_file_name("-build.rs"))
+                    .filter(|file| file.exists()),
             )
             .args(libraries)
             .current_dir(root)
@@ -2679,6 +2680,50 @@ fn a_change_compiles_only_the_crates_that_use_it() {
     assert_eq!(change("frame/tick/step.rs"), ["app", "demo", "frame_tick"]);
     assert_eq!(change("made/code.rs"), ["demo", "made"]);
     assert_eq!(change("testing/+.rs"), ["demo", "testing"]);
+}
+
+#[test]
+fn only_crates_that_ask_for_it_have_a_build_script() {
+    let dir = root();
+    let root = dir.path();
+    settings(root, PACKAGES);
+    let macros = "#[macro_export]\nmacro_rules! folder {\n    () => {\n        env!(\"CARGO_MANIFEST_DIR\")\n    };\n}\n";
+    let asks = "pub const NAME: &str = env!(\"CARGO_PKG_NAME\");\n";
+    let tested = "#[cfg(test)]\n#[path = \"__tests__/code.rs\"]\nmod tests;\n";
+    let test = "#[test]\nfn finds() {\n    assert!(env!(\"CARGO_MANIFEST_DIR\").ends_with(\"packages\"));\n}\n";
+    let lists = |other: &str| json!({ "dependencies": { other: "workspace:*" } });
+    package(root, "plain", json!({}), &[("+.rs", "pub fn one() {}\n")]);
+    package(root, "asks", json!({}), &[("+.rs", asks)]);
+    let files = [("+.rs", tested), ("__tests__/code.rs", test)];
+    package(root, "tested", json!({}), &files);
+    let files = [("+.rs", ""), ("build.rs", "pub fn main() {}\n")];
+    package(root, "own", json!({}), &files);
+    package(root, "macros", json!({}), &[("+.rs", macros)]);
+    package(
+        root,
+        "uses",
+        lists("@-/org.example.macros"),
+        &[("+.rs", WIRING)],
+    );
+    generate(root);
+    let scripted = |name: &str| {
+        let folder = format!("packages/-crates/org_example_{name}");
+        let listed = read(root, &format!("{folder}/Cargo.toml")).contains("build = ");
+        assert_eq!(
+            root.join(folder).join("-build.rs").exists(),
+            listed,
+            "{name}"
+        );
+        listed
+    };
+    let names = ["plain", "asks", "tested", "own", "macros", "uses"];
+    let expected = [false, true, true, true, true, true];
+    assert_eq!(names.map(scripted), expected);
+    assert_eq!(passed(&cargo(root, &["test", "--workspace"])).len(), 1);
+    // One that no longer asks loses its script.
+    write(root, "packages/org/example/asks/+.rs", "");
+    generate(root);
+    assert!(!scripted("asks"));
 }
 
 #[test]

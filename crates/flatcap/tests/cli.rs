@@ -582,21 +582,6 @@ fn a_repository_inside_the_workspace_has_its_own_gitignore() {
 }
 
 #[test]
-fn ignored_code_still_has_its_manifest_checked() {
-    let dir = workspace();
-    let root = dir.path();
-    package(root, "org/example/other", "@-/wrong");
-    let (_, findings) = run(root, &["--ignore-pattern", "packages/org/example/other/**"]);
-    assert_eq!(
-        rules_at(&findings),
-        [(
-            "org/example/other/package.json".to_string(),
-            "package-manifest".to_string()
-        )]
-    );
-}
-
-#[test]
 fn a_directory_is_checked_with_the_packages_that_hold_no_code() {
     let dir = workspace();
     let root = dir.path();

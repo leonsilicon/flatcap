@@ -16,7 +16,7 @@
 //! keeps its name, its features, and all programs and shared tests, and re-exports the rest.
 
 use crate::condition::{Condition, Platform};
-use crate::disk::{Disk, Kind, PackageInfo};
+use crate::disk::{read_text, Disk, Kind, PackageInfo};
 use crate::fix::Fix;
 use crate::graph::{components, cyclic_groups, shortest_cycle};
 use crate::paths::*;
@@ -27,6 +27,7 @@ use crate::settings::{Settings, Split};
 use crate::slices::{self, Lock, LOCK_FILE};
 use crate::switches::{Active, AppCrates, Switch, Switches, APPS};
 use crate::workspace::{Root, Roots};
+use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -155,7 +156,24 @@ pub struct RustPackage {
     deps: Vec<Dep>,
 }
 
+/// Whether code reads what Cargo says about its crate.
+#[derive(Clone, Copy, Default)]
+struct Asks {
+    itself: bool,
+    /// A macro may, which other packages can use.
+    in_macros: bool,
+}
+
+/// What Cargo says about a crate that differs between a part and the shared crate.
+const CRATE_VARIABLES: [&str; 2] = ["CARGO_MANIFEST_", "CARGO_PKG_NAME"];
+
 impl RustPackage {
+    /// Whether the shared crate itself compiles some of it when the packages are split into several.
+    fn stays(&self) -> bool {
+        let mut kinds = ["bin", "test", "bench", "example"].iter();
+        self.entry.is_none() || kinds.any(|kind| !self.targets(kind).is_empty())
+    }
+
     pub fn name(&self) -> &str {
         self.info.name.as_deref().unwrap_or("null")
     }
@@ -1407,6 +1425,59 @@ impl Planner<'_> {
         sizes.sum()
     }
 
+    /// Which parts have a build script. Each costs Cargo two more steps in every build, so only those have one whose
+    /// packages have their own, or whose code asks Cargo about its crate and has to hear about the shared one.
+    fn scripted(&self) -> Vec<bool> {
+        let packages = &self.plan.packages;
+        let asks: Vec<Asks> = packages
+            .par_iter()
+            .map(|package| self.asks(&package.info.dir))
+            .collect();
+        let needs = |index: &usize| {
+            // Its tests can use the macros of what only they list.
+            let listed = packages[*index].deps.iter().filter_map(Dep::package);
+            let used = self.plan.below(&listed.collect::<Vec<_>>());
+            packages[*index].build_script.is_some()
+                || asks[*index].itself
+                || used.into_iter().any(|used| asks[used].in_macros)
+        };
+        let parts = self.plan.parts.iter();
+        parts.map(|part| part.packages.iter().any(needs)).collect()
+    }
+
+    /// Whether the Rust files of a package, those of its tests included, read what Cargo says about their crate.
+    fn asks(&self, dir: &Path) -> Asks {
+        let disk = self.root.disk;
+        let mut out = Asks::default();
+        for entry in disk.list(dir).iter() {
+            let path = dir.join(&*entry.name);
+            let found = match entry.kind {
+                Kind::File if entry.name.ends_with(".rs") && *entry.name != *WIRING_FILE => {
+                    read_text(&path, |text| {
+                        let itself = CRATE_VARIABLES.iter().any(|name| text.contains(name));
+                        Asks {
+                            itself,
+                            in_macros: itself && text.contains("macro_rules!"),
+                        }
+                    })
+                    .unwrap_or_default()
+                }
+                Kind::Dir
+                    if !entry.ignored
+                        && *entry.name != *"node_modules"
+                        && !disk.has(&path, "package.json")
+                        && !disk.has(&path, "Cargo.toml") =>
+                {
+                    self.asks(&path)
+                }
+                _ => continue,
+            };
+            out.itself |= found.itself;
+            out.in_macros |= found.in_macros;
+        }
+        out
+    }
+
     /// The parts that the packages of each part use, and in which tables they list them.
     fn part_uses(&self) -> Vec<BTreeMap<usize, BTreeSet<Table>>> {
         let Plan {
@@ -1605,7 +1676,8 @@ impl Planner<'_> {
             .enumerate()
             .map(|(index, package)| (package.module.as_str(), index))
             .collect();
-        for (part, uses) in self.plan.parts.iter().zip(self.part_uses()) {
+        let scripted = self.scripted();
+        for (at, (part, uses)) in self.plan.parts.iter().zip(self.part_uses()).enumerate() {
             let own = || part.packages.iter().map(|index| &packages[*index]);
             let mut listed: BTreeSet<(Table, &str)> = BTreeSet::new();
             for dep in own().flat_map(|package| &package.deps) {
@@ -1688,7 +1760,9 @@ impl Planner<'_> {
             let mut out = format!("# {NOTICE}. Do not edit.\n# {}\n", modules.join(", "));
             let mut package = Map::from_iter([("name".to_string(), part.name.clone().into())]);
             package.extend(self.shared_keys());
-            package.insert("build".into(), BUILD_FILE.into());
+            if scripted[at] {
+                package.insert("build".into(), BUILD_FILE.into());
+            }
             section(&mut out, "[package]", &package);
             // With the name of the crate itself, code is in the same place for a log or the name of a type.
             let library = [
@@ -1786,8 +1860,19 @@ impl Planner<'_> {
                 parts.insert(&package.module, vec![part]);
             }
         }
+        // The parts turn on the libraries of their packages. Cargo goes through all dependencies of the crate for each
+        // that a feature lists, so only packages with programs or tests list theirs here again.
+        let apart: HashSet<&str> = packages
+            .iter()
+            .zip(&self.plan.part_of)
+            .filter(|(package, part)| part.is_some() && !package.stays())
+            .map(|(package, _)| package.module.as_str())
+            .collect();
         out.extend(switches.into_iter().map(|(name, mut items)| {
             let base = name.split('+').next().unwrap_or(&name);
+            if apart.contains(base) {
+                items.retain(|item| library_of(item).is_none());
+            }
             let parts = parts.get(base).into_iter().flatten();
             items.extend(parts.map(|part| format!("{part}{name}")));
             (name, list(items))
@@ -2064,19 +2149,15 @@ impl Planner<'_> {
             ..
         } = &self.plan;
         // Programs and tests can need what the script of their package prints, and stay with the crate itself.
-        let programs = |package: &RustPackage| {
-            let mut kinds = ["bin", "test", "bench", "example"].iter();
-            package.entry.is_none() || kinds.any(|kind| !package.targets(kind).is_empty())
-        };
         let own: Vec<usize> = (0..packages.len())
-            .filter(|index| parts.is_empty() || programs(&packages[*index]))
+            .filter(|index| parts.is_empty() || packages[*index].stays())
             .collect();
         let start = match parts.is_empty() {
             true => format!("{BUILD_START}{BUILD_KNIFE}"),
             false => BUILD_START.to_string(),
         };
         let mut files = vec![(folder.clone(), self.build_script(&own, "", &start))];
-        for part in parts {
+        for (part, _) in parts.iter().zip(self.scripted()).filter(|(_, has)| *has) {
             let start =
                 format!("{BUILD_START}{BUILD_PART}").replace("{NAME}", &self.plan.crate_name);
             files.push((

@@ -336,6 +336,12 @@ Some things that one crate allows do not work in several, and `generate` or the 
 - `#[non_exhaustive]` counts between crates.
 - A `build.rs` cannot use `env!("CARGO_MANIFEST_DIR")`. If its package has programs or tests, it runs twice.
 
+Each build script costs Cargo two more steps in every build, so only some of the crates get a `-build.rs`: those of a
+package with its own `build.rs`, and those whose code, or a macro of a package that they list, has the text
+`CARGO_MANIFEST_` or `CARGO_PKG_NAME`. For these the script says what holds for the shared crate. What a macro of an outside
+crate makes of these variables is about the generated crate: `clap` takes the name of a program from there, for example, so
+give it one with `#[command(name = "…")]`.
+
 `flatcap cargo` picks the right crates. With Cargo itself, `check`, `clippy` and `test` take `--workspace`. Builds take
 `--package demo` or, in the root `Cargo.toml`, `default-members = ["packages", "apps/*/crates/*"]`: the libraries all have
 the same name, and `cargo build --workspace` warns about that.
