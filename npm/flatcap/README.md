@@ -322,6 +322,9 @@ and its features, re-exports the others, and has the programs and the tests in `
 the names in logs do not change either. More crates mean less to compile after a change, and more work for Cargo in each
 build, so measure what is best for your project. `Cargo.lock` lists them all.
 
+A crate with one package lists what `package.json` does, and only what is optional there is optional. In one with more,
+each package is a feature that turns on what it needs. Both take in other packages by name, and only those they list.
+
 With slices, `generate` saves which package is in which slice in `flatcap.lock`, beside the root `Cargo.toml`. Commit it.
 The groups then stay as they are, and a new package does not have the others compiled again: it goes into the first slice
 that uses it, or else into the last. When enough has changed, `flatcap generate --regroup` groups all packages again, as a
@@ -334,6 +337,7 @@ Some things that one crate allows do not work in several, and `generate` or the 
 - An `impl` for a type has to be in the crate of the type or of the trait.
 - A package can check only the features that it declares, not those of others.
 - `#[non_exhaustive]` counts between crates.
+- A macro is not in the root of `demo`: name it through its package, as `demo::org_example_clock::seconds!`.
 - A `build.rs` cannot use `env!("CARGO_MANIFEST_DIR")`. If its package has programs or tests, it runs twice.
 
 Each build script costs Cargo two more steps in every build, so only some of the crates get a `-build.rs`: those of a

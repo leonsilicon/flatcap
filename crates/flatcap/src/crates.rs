@@ -223,6 +223,37 @@ impl RustPackage {
             && !self.features().any(|(_, list)| list.iter().any(&named))
     }
 
+    /// Whether a feature of the crate is this package itself, or what it needs on some platforms.
+    fn is_own_switch(&self, name: &str) -> bool {
+        let Some(rest) = name.strip_prefix(self.module.as_str()) else {
+            return false;
+        };
+        let part = rest.strip_prefix('+');
+        rest.is_empty() || part.is_some_and(|part| part.split('+').next() != Some("default"))
+    }
+
+    /// Where it lists an outside library that features can be about.
+    fn libraries<'a>(
+        &'a self,
+        key: &'a str,
+        libraries: &'a Libraries,
+    ) -> impl Iterator<Item = &'a Dep> {
+        self.deps.iter().filter(move |dep| {
+            let same = matches!(&dep.source, Source::External(name) if name == key);
+            same && match dep.table {
+                Table::Normal => true,
+                Table::Build => !libraries.is_shared(key),
+                Table::Dev => false,
+            }
+        })
+    }
+
+    /// Whether it lists another package as optional.
+    fn may_use(&self, target: usize) -> bool {
+        let mut deps = self.deps.iter().filter(|dep| dep.table == Table::Normal);
+        deps.any(|dep| dep.optional() && dep.package() == Some(target))
+    }
+
     /// The features it declares that others can declare too, and those that its optional libraries are.
     fn shared_features(&self) -> impl Iterator<Item = &str> {
         let own = self.features().map(|(name, _)| name);
@@ -279,6 +310,14 @@ fn dependency_sections(out: &mut String, tables: &Dependencies) {
 const UP: &str = "../../";
 
 impl Part {
+    /// Its package, if it has only one. Such a part is there only for that package, so no feature has to turn it on.
+    fn alone(&self) -> Option<usize> {
+        match self.packages.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        }
+    }
+
     /// How another crate lists it: it is there only with a package in it. `from` is the way to the folder of parts.
     fn dependency(&self, from: &str) -> Value {
         json!({
@@ -287,6 +326,14 @@ impl Part {
             "default-features": false,
             "optional": true,
         })
+    }
+}
+
+/// A dependency as Cargo.toml has it: only the version, if there is nothing else.
+fn short(spec: Map<String, Value>) -> Value {
+    match spec.get("version") {
+        Some(version) if spec.len() == 1 => version.clone(),
+        _ => Value::Object(spec),
     }
 }
 
@@ -591,11 +638,12 @@ fn plan_with(root: &Root, infos: &[Arc<PackageInfo>], regroup: bool) -> Option<P
         planner.split(settings.split, regroup);
         planner.write_manifests();
         planner.write_app_crates();
-        planner.write_libraries();
+        let entries = planner.entry_files();
+        planner.write_libraries(&entries);
         planner.write_tests();
         planner.check_build_scripts();
         planner.write_build_scripts();
-        planner.write_wiring();
+        planner.write_wiring(&entries);
         planner.find_leftovers(infos);
     }
     Some(planner.plan)
@@ -1577,7 +1625,7 @@ impl Planner<'_> {
         table.insert("exclude".into(), json!(["node_modules"]));
         section(&mut out, "[package]", &table);
         // Cargo leaves this to the tools that read it: which module is which package, where, and with what metadata.
-        let listed = packages.iter().map(|package| {
+        let listed = packages.iter().enumerate().map(|(index, package)| {
             let mut entry = Map::from_iter([
                 ("name".into(), Value::String(package.name().to_string())),
                 (
@@ -1585,7 +1633,7 @@ impl Planner<'_> {
                     Value::String(self.path_of(&package.info.dir)),
                 ),
             ]);
-            if let Some(part) = self.part(package) {
+            if let Some(part) = self.part(index) {
                 entry.insert("crate".into(), part.name.clone().into());
             }
             let own = package.cargo.get("package").and_then(|p| p.get("metadata"));
@@ -1657,13 +1705,8 @@ impl Planner<'_> {
     }
 
     /// The crate that a package is in, if there are several.
-    fn part(&self, package: &RustPackage) -> Option<&Part> {
-        let index = self
-            .plan
-            .packages
-            .iter()
-            .position(|p| p.module == package.module)?;
-        self.plan.parts.get((*self.plan.part_of.get(index)?)?)
+    fn part(&self, package: usize) -> Option<&Part> {
+        self.plan.parts.get((*self.plan.part_of.get(package)?)?)
     }
 
     /// The `Cargo.toml` of each part: the features and libraries of its packages, with the parts that they use.
@@ -1679,6 +1722,7 @@ impl Planner<'_> {
         let scripted = self.scripted();
         for (at, (part, uses)) in self.plan.parts.iter().zip(self.part_uses()).enumerate() {
             let own = || part.packages.iter().map(|index| &packages[*index]);
+            let alone = part.alone();
             let mut listed: BTreeSet<(Table, &str)> = BTreeSet::new();
             for dep in own().flat_map(|package| &package.deps) {
                 if let Source::External(key) = &dep.source {
@@ -1704,8 +1748,22 @@ impl Planner<'_> {
             };
             let mut features = Map::new();
             for (name, items) in self.plan.switches.features().filter(|(name, _)| has(name)) {
+                // The others name the feature of a package, but what it always needs is there without it.
+                if alone.is_some_and(|only| packages[only].is_own_switch(&name)) {
+                    features.insert(name, json!([]));
+                    continue;
+                }
                 let items = items.into_iter().filter_map(|item| {
                     if let Some(key) = library_of(&item) {
+                        // Cargo refuses to turn on what is not optional.
+                        let always = alone.is_some_and(|only| {
+                            let mut deps = packages[only].libraries(key, &libraries).peekable();
+                            deps.peek().is_some() && !deps.any(Dep::optional)
+                        });
+                        if always {
+                            let feature = item.split_once('/').map(|(_, feature)| feature);
+                            return feature.map(|feature| format!("{key}/{feature}"));
+                        }
                         let optional = listed.contains(&(Table::Normal, key))
                             || listed.contains(&(Table::Build, key)) && !libraries.is_shared(key);
                         // What only tests use is not optional.
@@ -1718,6 +1776,11 @@ impl Planner<'_> {
                         return Some(item);
                     }
                     let owner = owners.get(item.split('+').next()?)?;
+                    if alone.is_some_and(|only| {
+                        item == packages[*owner].module && !packages[only].may_use(*owner)
+                    }) {
+                        return None;
+                    }
                     let used = self.plan.part_of[*owner].filter(|used| {
                         uses.get(used)
                             .is_some_and(|tables| tables.contains(&Table::Normal))
@@ -1728,8 +1791,18 @@ impl Planner<'_> {
                 features.insert(name, items.into());
             }
 
-            let mut own_tables = Dependencies::new();
-            for (other, used) in &uses {
+            // What tests of any package ask of these.
+            let itself = |spec: &Value| {
+                let mut spec = spec.clone();
+                let asked = spec.get_mut("features")?.as_array_mut()?;
+                asked.retain(|name| name.as_str().is_some_and(has));
+                (!asked.is_empty()).then(|| (part.name.clone(), spec))
+            };
+            let mut own_tables = match alone {
+                Some(only) => self.own_dependencies(only, &libraries),
+                None => Dependencies::new(),
+            };
+            for (other, used) in uses.iter().filter(|_| alone.is_none()) {
                 let other = &self.plan.parts[*other];
                 for table in used {
                     let mut spec = other.dependency("../");
@@ -1744,12 +1817,9 @@ impl Planner<'_> {
             for ((platform, table), entries) in tables {
                 let entries = entries.iter().filter_map(|(key, spec)| {
                     if *table == Table::Dev && *key == self.plan.crate_name {
-                        let mut spec = spec.clone();
-                        let asked = spec.get_mut("features")?.as_array_mut()?;
-                        asked.retain(|name| name.as_str().is_some_and(has));
-                        return (!asked.is_empty()).then(|| (part.name.clone(), spec));
+                        return itself(spec);
                     }
-                    let listed = listed.contains(&(*table, key.as_str()));
+                    let listed = alone.is_none() && listed.contains(&(*table, key.as_str()));
                     listed.then(|| (key.clone(), spec.clone()))
                 });
                 let known = own_tables.entry((platform.clone(), *table)).or_default();
@@ -1780,6 +1850,102 @@ impl Planner<'_> {
             let folder = self.plan.folder.join(PARTS).join(folder);
             self.write(folder.join("Cargo.toml"), text);
         }
+    }
+
+    /// The dependency tables of a part with only this package: what the package lists, as it lists it. Without another
+    /// package beside it, only what the package itself says is optional has to be.
+    fn own_dependencies(&self, index: usize, libraries: &Libraries) -> Dependencies {
+        let Plan {
+            packages,
+            parts,
+            part_of,
+            ..
+        } = &self.plan;
+        let mut tables = Dependencies::new();
+        let deps = packages[index].deps.iter();
+        let deps = deps.filter(|dep| dep.table != Table::Build);
+        let mut used: Vec<(usize, usize, &Dep)> = deps
+            .filter_map(|dep| {
+                let target = dep.package().filter(|target| *target != index)?;
+                Some((part_of[target]?, target, dep))
+            })
+            .collect();
+        used.sort_by_key(|(part, target, _)| (*part, *target));
+        for (part, target, dep) in used {
+            let part = &parts[part];
+            let entries = tables.entry((dep.platform.clone(), dep.table));
+            let spec = entries.or_default().entry(part.key.clone());
+            let spec = spec.or_insert_with(|| part.dependency("../"));
+            // A feature of the package turns it on, with what it asks for. Tests always have theirs.
+            let Some(spec) = spec
+                .as_object_mut()
+                .filter(|_| dep.table == Table::Dev || !dep.optional())
+            else {
+                continue;
+            };
+            spec.shift_remove("optional");
+            let module = &packages[target].module;
+            let wanted = self.plan.listed(dep, target).into_iter();
+            let wanted = wanted
+                .filter(|name| name != "default" && (part.alone().is_none() || name != module));
+            let wanted: Vec<Value> = wanted.map(Value::String).collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let features = spec.entry("features").or_insert_with(|| json!([]));
+            if let Value::Array(features) = features {
+                for name in wanted {
+                    if !features.contains(&name) {
+                        features.push(name);
+                    }
+                }
+            }
+        }
+
+        type Specs = BTreeMap<String, (Map<String, Value>, bool)>;
+        let mut outside: BTreeMap<(Option<Condition>, Table), Specs> = BTreeMap::new();
+        let mut add = |dep: &Dep, table: Table, optional: bool| {
+            let Source::External(key) = &dep.source else {
+                return;
+            };
+            let mut spec = dep.spec.clone();
+            spec.shift_remove("optional");
+            let entries = outside.entry((dep.platform.clone(), table)).or_default();
+            match entries.get_mut(key) {
+                None => {
+                    entries.insert(key.clone(), (spec, optional));
+                }
+                // Those that do not fit together are reported for the shared crate.
+                Some((known, only)) => {
+                    merge_specs(known, &spec);
+                    *only &= optional;
+                }
+            }
+        };
+        for dep in &packages[index].deps {
+            let always = match (&dep.source, dep.table) {
+                (_, Table::Dev) => true,
+                (Source::External(key), Table::Build) => libraries.is_shared(key),
+                _ => false,
+            };
+            add(dep, dep.table, dep.optional() && !always);
+        }
+        for used in self.build_time([index]).into_keys() {
+            let deps = packages[used].deps.iter();
+            for dep in deps.filter(|dep| dep.table == Table::Normal) {
+                add(dep, Table::Build, false);
+            }
+        }
+        for (place, specs) in outside {
+            let specs = specs.into_iter().map(|(key, (mut spec, optional))| {
+                if optional {
+                    spec.insert("optional".to_string(), Value::Bool(true));
+                }
+                (key, short(spec))
+            });
+            tables.entry(place).or_default().extend(specs);
+        }
+        tables
     }
 
     /// The `[package]` keys that every crate in packagesDir takes from the workspace.
@@ -1995,11 +2161,7 @@ impl Planner<'_> {
                     if key.1 != Table::Dev && !always {
                         spec.insert("optional".to_string(), Value::Bool(true));
                     }
-                    let value = match spec.get("version") {
-                        Some(version) if spec.len() == 1 => version.clone(),
-                        _ => Value::Object(spec),
-                    };
-                    (name, value)
+                    (name, short(spec))
                 });
                 let entries = entries.collect();
                 (key, entries)
@@ -2016,67 +2178,113 @@ impl Planner<'_> {
         )
     }
 
-    fn write_libraries(&mut self) {
-        let every: Vec<usize> = (0..self.plan.packages.len()).collect();
-        let parts = &self.plan.parts;
-        let on = |part: &Part| format!("feature = \"{}\"", part.key);
-        let all: Vec<(&Part, String)> = parts.iter().map(|part| (part, on(part))).collect();
-        let mut files = vec![(
-            self.plan.folder.clone(),
-            match parts.is_empty() {
-                true => self.library(&every, &[], ""),
-                false => self.library(&[], &all, ""),
-            },
-        )];
-        for (part, uses) in parts.iter().zip(self.part_uses()) {
-            let uses = uses.iter().map(|(used, tables)| {
-                let used = &parts[*used];
-                let normal = tables.contains(&Table::Normal);
-                let condition = match (normal, tables.contains(&Table::Dev)) {
-                    (true, true) => format!("any(test, {})", on(used)),
-                    (true, false) => on(used),
-                    _ => "test".to_string(),
-                };
-                (used, condition)
-            });
-            let uses: Vec<(&Part, String)> = uses.collect();
-            let folder = self.plan.folder.join(PARTS).join(&part.folder);
-            files.push((folder, self.library(&part.packages, &uses, UP)));
+    /// What the entry file of each package says.
+    fn entry_files(&self) -> Vec<EntryFile> {
+        let entries = self.plan.packages.par_iter().map(|package| {
+            let entry = package.entry.as_deref();
+            entry.map(read_entry_file).unwrap_or_default()
+        });
+        entries.collect()
+    }
+
+    fn write_libraries(&mut self, entries: &[EntryFile]) {
+        let Plan {
+            packages,
+            parts,
+            part_of,
+            folder,
+            ..
+        } = &self.plan;
+        let on = |index: usize| format!("feature = \"{}\"", packages[index].module);
+        let root = match parts.is_empty() {
+            true => {
+                let every: Vec<usize> = (0..packages.len()).collect();
+                self.library(&every, &[], "")
+            }
+            false => {
+                let every = parts.iter().flat_map(|part| &part.packages);
+                let imports = every.map(|index| Import {
+                    package: *index,
+                    public: true,
+                    condition: Some(on(*index)),
+                });
+                self.library(&[], &imports.collect::<Vec<_>>(), "")
+            }
+        };
+        let mut files = vec![(folder.clone(), root)];
+        for (at, part) in parts.iter().enumerate() {
+            // The packages of other parts, in the order of those, with what each package here wants them under.
+            let mut uses: BTreeMap<(usize, usize), (bool, BTreeSet<String>)> = BTreeMap::new();
+            for index in &part.packages {
+                for (target, conditions) in self.listed_by(*index) {
+                    let Some(place) = part_of[target].filter(|place| *place != at) else {
+                        continue;
+                    };
+                    let (public, all) = uses.entry((place, target)).or_default();
+                    // Rust does not re-export what a private `use` brings in.
+                    *public |= entries[*index].shown.contains(&packages[target].lib_name);
+                    all.extend(conditions.into_iter().map(|condition| {
+                        match (part.alone(), condition.is_empty()) {
+                            (Some(_), _) => condition,
+                            (None, true) => on(*index),
+                            (None, false) => format!("all({}, {condition})", on(*index)),
+                        }
+                    }));
+                }
+            }
+            let imports = uses
+                .into_iter()
+                .map(|((_, package), (public, conditions))| Import {
+                    package,
+                    public,
+                    condition: any_of(conditions),
+                });
+            let text = self.library(&part.packages, &imports.collect::<Vec<_>>(), UP);
+            files.push((folder.join(PARTS).join(&part.folder), text));
         }
         for (folder, text) in files {
             self.write(folder.join(LIBRARY_FILE), text);
         }
     }
 
-    /// The root file of a crate with some packages, which re-exports some parts, each under a condition. `up` is the
-    /// way from its folder to packagesDir.
-    fn library(&self, packages: &[usize], parts: &[(&Part, String)], up: &str) -> String {
+    /// The root file of a crate with some packages, which takes in some of other parts by name. `up` is the way from
+    /// its folder to packagesDir.
+    fn library(&self, packages: &[usize], imports: &[Import], up: &str) -> String {
         let mut out = self.opening();
-        for (part, condition) in parts {
+        for import in imports {
+            let module = &self.plan.packages[import.package].module;
+            let Some(part) = self.part(import.package) else {
+                continue;
+            };
+            let condition = import.condition.as_deref();
+            let condition = condition.map(|condition| cfg(condition) + "\n");
             out.push_str(&format!(
-                "\n#[cfg({condition})]\n#[allow(unused_imports)]\npub use {}::*;\n",
+                "\n{}#[allow(unused_imports)]\n{}use {}::{module};\n",
+                condition.unwrap_or_default(),
+                if import.public { "pub " } else { "" },
                 part.key.replace('-', "_")
             ));
         }
+        // A part with one package is that package.
+        let gated = up.is_empty() || packages.len() > 1;
         for package in packages.iter().map(|index| &self.plan.packages[*index]) {
             let Some(entry) = &package.entry else {
                 continue;
             };
             let (name, entry) = (&package.module, format!("{up}{}", self.path_of(entry)));
+            let on = match gated {
+                true => format!("#[cfg(feature = \"{name}\")]\n"),
+                false => String::new(),
+            };
             // A blank line between items keeps rustfmt from reordering them.
-            out.push_str(&format!(
-                "\n#[cfg(feature = \"{name}\")]\n#[path = \"{entry}\"]\npub mod {name};\n"
-            ));
+            out.push_str(&format!("\n{on}#[path = \"{entry}\"]\npub mod {name};\n"));
             // Where its #![cfg] is not met there is no module at all, but others may name it.
             let condition = match package.cfg.as_slice() {
                 [] => continue,
                 [only] => format!("not({only})"),
                 many => format!("not(all({}))", many.join(", ")),
             };
-            out.push_str(&format!(
-                "\n#[cfg(feature = \"{name}\")]\n{}\npub mod {name} {{}}\n",
-                cfg(&condition)
-            ));
+            out.push_str(&format!("\n{on}{}\npub mod {name} {{}}\n", cfg(&condition)));
         }
         out
     }
@@ -2174,6 +2382,8 @@ impl Planner<'_> {
     /// some packages again, each in the folder of its package. `up` is the way from its folder to packagesDir.
     fn build_script(&self, own: &[usize], up: &str, start: &str) -> String {
         let packages = &self.plan.packages;
+        // A part with one package is that package.
+        let gated = up.is_empty() || own.len() > 1;
         let mut modules = Vec::new();
         for (index, users) in self.build_time(own.iter().copied()) {
             let Some(entry) = &packages[index].entry else {
@@ -2183,12 +2393,16 @@ impl Planner<'_> {
                 .iter()
                 .map(|user| format!("feature = \"{}\"", packages[*user].module))
                 .collect();
+            let condition = cfg(&match users.as_slice() {
+                [only] => only.clone(),
+                many => format!("any({})", many.join(", ")),
+            });
             modules.push(format!(
-                "{}\n#[path = \"{up}{}\"]\nmod {};\n",
-                cfg(&match users.as_slice() {
-                    [only] => only.clone(),
-                    many => format!("any({})", many.join(", ")),
-                }),
+                "{}#[path = \"{up}{}\"]\nmod {};\n",
+                match gated {
+                    true => condition + "\n",
+                    false => String::new(),
+                },
                 self.path_of(entry),
                 packages[index].module
             ));
@@ -2199,12 +2413,20 @@ impl Planner<'_> {
                 continue;
             };
             let name = &package.module;
+            let on = match gated {
+                true => format!("#[cfg(feature = \"{name}\")]\n"),
+                false => String::new(),
+            };
             modules.push(format!(
-                "#[cfg(feature = \"{name}\")]\n#[path = \"{up}{}\"]\nmod build_{name};\n",
+                "{on}#[path = \"{up}{}\"]\nmod build_{name};\n",
                 self.path_of(script)
             ));
             scripts.push(format!(
-                "        #[cfg(feature = \"{name}\")]\n        (\"{}\", || build_{name}::main().report()),\n",
+                "{}        (\"{}\", || build_{name}::main().report()),\n",
+                match gated {
+                    true => format!("        {on}"),
+                    false => String::new(),
+                },
                 self.path_of(&package.info.dir)
             ));
         }
@@ -2223,14 +2445,14 @@ impl Planner<'_> {
             .replace("{FOLDER}", folder)
     }
 
-    fn write_wiring(&mut self) {
+    fn write_wiring(&mut self, entries: &[EntryFile]) {
         let mut files = Vec::new();
         let mut problems = Vec::new();
         for (index, package) in self.plan.packages.iter().enumerate() {
             let Some(entry) = &package.entry else {
                 continue;
             };
-            let code = read_entry_file(entry);
+            let code = &entries[index];
             let mut problem = |message: String, fix: Option<Fix>| {
                 problems.push(Problem {
                     dir: package.info.dir.clone(),
@@ -2259,12 +2481,9 @@ impl Planner<'_> {
         }
     }
 
-    /// A `use` for each package that `index` lists, under the package's own crate name.
-    fn wiring(&self, index: usize, shown: &HashSet<String>) -> Result<String, String> {
-        let packages = &self.plan.packages;
-        let package = &packages[index];
-        let mut blocks = vec![format!("// {NOTICE} from package.json. Do not edit.")];
-        // Each dependency, with every condition it is listed under; an empty one is always met.
+    /// The other packages that one lists, each with every condition it is listed under; an empty one is always met.
+    fn listed_by(&self, index: usize) -> BTreeMap<usize, BTreeSet<String>> {
+        let package = &self.plan.packages[index];
         let mut uses: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
         for dep in package.deps.iter().filter(|d| d.table != Table::Build) {
             let Some(target) = dep.package().filter(|target| *target != index) else {
@@ -2274,19 +2493,23 @@ impl Planner<'_> {
                 .or_default()
                 .insert(self.condition(package, dep, target));
         }
-        for (target, conditions) in uses {
+        uses
+    }
+
+    /// A `use` for each package that `index` lists, under the package's own crate name.
+    fn wiring(&self, index: usize, shown: &HashSet<String>) -> Result<String, String> {
+        let packages = &self.plan.packages;
+        let mut blocks = vec![format!("// {NOTICE} from package.json. Do not edit.")];
+        for (target, conditions) in self.listed_by(index) {
             let RustPackage {
                 lib_name, module, ..
             } = &packages[target];
             if packages[target].entry.is_none() {
                 return Err(format!("{} has no library to use", packages[target].name()));
             }
-            let conditions: Vec<String> = conditions.into_iter().collect();
-            let cfg = match conditions.as_slice() {
-                [first, ..] if first.is_empty() => String::new(),
-                [only] => format!("#[cfg({only})]\n"),
-                many => format!("#[cfg(any({}))]\n", many.join(", ")),
-            };
+            let condition = any_of(conditions);
+            let cfg = condition.map(|condition| format!("#[cfg({condition})]\n"));
+            let cfg = cfg.unwrap_or_default();
             let renamed = match module == lib_name {
                 true => String::new(),
                 false => format!(" as {lib_name}"),
@@ -2829,6 +3052,24 @@ pub fn code_start(text: &str) -> usize {
     match text[start..].strip_prefix("#!") {
         Some(rest) if !rest.trim_start().starts_with('[') => text.find('\n').unwrap_or(text.len()),
         _ => start,
+    }
+}
+
+/// A package of another part that the root file of a crate takes in.
+struct Import {
+    package: usize,
+    /// Whether others get it from here too.
+    public: bool,
+    condition: Option<String>,
+}
+
+/// The condition that one of these is met, or none if it always is: an empty one is.
+fn any_of(conditions: BTreeSet<String>) -> Option<String> {
+    let conditions: Vec<String> = conditions.into_iter().collect();
+    match conditions.as_slice() {
+        [first, ..] if first.is_empty() => None,
+        [only] => Some(only.clone()),
+        many => Some(format!("any({})", many.join(", "))),
     }
 }
 

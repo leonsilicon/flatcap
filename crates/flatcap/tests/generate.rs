@@ -2494,11 +2494,8 @@ fn compiled(root: &Path, args: &[&str]) -> Vec<String> {
     names
 }
 
-/// A workspace with what a crate of its own could get wrong: a script that uses a package, tests that use what uses
-/// them, a library, features of several packages, a package without a library and one for another platform.
-fn varied() -> tempfile::TempDir {
-    let dir = workspace();
-    let root = dir.path();
+/// A library from outside the packages, in the catalog.
+fn outside(root: &Path) {
     let manifest =
         read(root, "Cargo.toml") + "\n[workspace.dependencies]\noutside = { path = \"outside\" }\n";
     write(root, "Cargo.toml", &manifest);
@@ -2509,6 +2506,14 @@ fn varied() -> tempfile::TempDir {
         "outside/src/lib.rs",
         "pub const MORE: bool = cfg!(feature = \"more\");\n",
     );
+}
+
+/// A workspace with what a crate of its own could get wrong: a script that uses a package, tests that use what uses
+/// them, a library, features of several packages, a package without a library and one for another platform.
+fn varied() -> tempfile::TempDir {
+    let dir = workspace();
+    let root = dir.path();
+    outside(root);
     let mut maker = json!({ "dev-dependencies": { "@-/org.example.user": "workspace:*" } });
     maker["build-dependencies"] = json!({ "@-/org.example.util": "workspace:*" });
     let code = "pub const MADE: &str = env!(\"MADE\");\n\n/// ```\n/// assert_eq!(demo::org_example_made::one(), 1);\n/// ```\npub fn one() -> u8 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn made() {\n        let made: &str = super::super::org_example_user::MADE;\n        assert_eq!(made, \"4\");\n        assert!(module_path!().starts_with(\"demo::org_example_made::\"));\n    }\n}\n";
@@ -2754,6 +2759,138 @@ fn each_crate_lists_only_what_its_packages_use() {
         ["frame_menu", "frame", "util"].map(|name| format!("package-org_example_{name}"))
     );
     assert_eq!(names("dev-dependencies"), ["package-org_example_testing"]);
+}
+
+#[test]
+fn a_crate_with_one_package_lists_what_that_needs_without_features() {
+    let dir = workspace();
+    let root = dir.path();
+    outside(root);
+    let fakes = json!({ "features": { "fake": [] } });
+    let code = "pub const FAKE: bool = cfg!(feature = \"fake\");\n";
+    package(root, "fakes", fakes, &[("+.rs", code)]);
+    // These use each other, so they are one crate.
+    let one = json!({ "dev-dependencies": { "@-/org.example.two": "workspace:*" } });
+    let code = "include!(\"-packages.rs\");\n\npub const ONE: u8 = 1;\n\n#[test]\nfn two() {\n    assert_eq!(org_example_two::TWO, 2);\n}\n";
+    package(root, "one", one, &[("+.rs", code)]);
+    let mut two = uses(&["one", "util"]);
+    two["dependencies"]["outside"] = json!({ "workspace": true, "optional": true });
+    // Another package has a feature of this name, and always has the library.
+    two["features"] = json!({ "loud": ["dep:outside", "outside?/more"] });
+    let code = "include!(\"-packages.rs\");\n\npub const TWO: u32 = org_example_one::ONE as u32 * 2;\n\npub fn four() -> u32 {\n    org_example_util::double(TWO)\n}\n";
+    package(root, "two", two, &[("+.rs", code)]);
+    let plain = json!({
+        "dependencies": {
+            "@-/org.example.util": "workspace:*",
+            "@-/org.example.fakes": { "features": ["fake"] },
+            "@-/org.example.frame": { "optional": true },
+            "outside": "catalog:",
+        },
+        "dev-dependencies": { "@-/org.example.testing": "workspace:*" },
+        "target": { "cfg(unix)": { "dependencies": { "@-/org.example.two": "workspace:*" } } },
+        "features": { "extra": ["dep:@-/org.example.frame"], "loud": ["outside/more"] },
+    });
+    let entry = "include!(\"-packages.rs\");\n\nmod code;\n#[cfg(feature = \"extra\")]\npub fn begin() -> u32 {\n    code::start()\n}\npub use org_example_util as util;\n";
+    let code = "#[cfg(feature = \"extra\")]\npub(super) fn start() -> u32 {\n    super::org_example_frame::Session::start().0\n}\n\n#[test]\nfn plain() {\n    use super::{org_example_fakes::FAKE, org_example_testing::EXPECTED};\n    assert_eq!(super::util::double(21), EXPECTED);\n    assert!(FAKE);\n    assert_eq!(outside::MORE, cfg!(feature = \"loud\"));\n    #[cfg(unix)]\n    assert_eq!(super::org_example_two::four(), 4);\n    #[cfg(feature = \"extra\")]\n    assert_eq!(start(), 21);\n}\n";
+    package(root, "plain", plain, &[("+.rs", entry), ("code.rs", code)]);
+    settings(root, PACKAGES);
+    generate(root);
+
+    let file = |name: &str| read(root, &format!("packages/-crates/org_example_{name}"));
+    let manifest: Value = {
+        let text: toml::Table = file("plain/Cargo.toml").parse().unwrap();
+        serde_json::to_value(text).unwrap()
+    };
+    let part = |name: &str| {
+        json!({
+            "package": format!("demo-package-org_example_{name}"),
+            "path": format!("../org_example_{name}"),
+            "default-features": false,
+        })
+    };
+    let with = |name: &str, key: &str, value: Value| {
+        let mut part = part(name);
+        part[key] = value;
+        part
+    };
+    assert_eq!(
+        manifest["dependencies"],
+        json!({
+            "package-org_example_util": part("util"),
+            "package-org_example_fakes": with("fakes", "features", json!(["fake"])),
+            "package-org_example_frame": with("frame", "optional", json!(true)),
+            "outside": { "workspace": true },
+        })
+    );
+    assert_eq!(
+        manifest["dev-dependencies"],
+        json!({ "package-org_example_testing": part("testing") })
+    );
+    // More than one package can be in that crate, so it has to be told which.
+    assert_eq!(
+        manifest["target"]["cfg(unix)"]["dependencies"],
+        json!({ "package-org_example_one": with("one", "features", json!(["org_example_two"])) })
+    );
+    assert_eq!(
+        manifest["features"],
+        json!({
+            "extra": ["package-org_example_frame/org_example_frame"],
+            "loud": ["outside/more"],
+            "org_example_plain": [],
+            "org_example_plain+unix": [],
+        })
+    );
+    // One that the entry file re-exports as a whole has to be public here too.
+    let library = file("plain/-lib.rs");
+    for lines in [
+        "\n\n#[allow(unused_imports)]\npub use package_org_example_util::org_example_util;\n",
+        "\n\n#[allow(unused_imports)]\nuse package_org_example_fakes::org_example_fakes;\n",
+        "\n#[cfg(feature = \"extra\")]\n#[allow(unused_imports)]\nuse package_org_example_frame::org_example_frame;\n",
+        "\n#[cfg(unix)]\n#[allow(unused_imports)]\nuse package_org_example_one::org_example_two;\n",
+        "\n#[cfg(test)]\n#[allow(unused_imports)]\nuse package_org_example_testing::org_example_testing;\n",
+        "\n\n#[path = \"../../org/example/plain/+.rs\"]\npub mod org_example_plain;\n",
+    ] {
+        assert!(library.contains(lines), "{lines} {library}");
+    }
+
+    // With two packages, features still say which of them is there and what it needs.
+    let both = file("one/Cargo.toml");
+    let two =
+        "org_example_two = [\"org_example_one\", \"package-org_example_util/org_example_util\"]\n";
+    assert!(both.contains(two), "{both}");
+    assert!(
+        both.contains("default-features = false, optional = true }"),
+        "{both}"
+    );
+    assert!(
+        both.contains("outside = { workspace = true, optional = true }"),
+        "{both}"
+    );
+    let library = file("one/-lib.rs");
+    for lines in [
+        "\n#[cfg(feature = \"org_example_two\")]\n#[allow(unused_imports)]\nuse package_org_example_util::org_example_util;\n",
+        "\n#[cfg(feature = \"org_example_two\")]\n#[path = ",
+    ] {
+        assert!(library.contains(lines), "{lines} {library}");
+    }
+    let shared = read(root, "packages/-lib.rs");
+    let lines = "\n#[cfg(feature = \"org_example_two\")]\n#[allow(unused_imports)]\npub use package_org_example_one::org_example_two;\n";
+    assert!(shared.contains(lines), "{shared}");
+    assert!(!shared.contains("::*"), "{shared}");
+
+    for more in [
+        &[][..],
+        &["--features", "extra"],
+        &["--features", "extra,loud"],
+    ] {
+        let shown = cargo(root, &[&["test", "--workspace"][..], more].concat());
+        assert!(
+            shown.contains("org_example_plain::code::plain ... ok"),
+            "{shown}"
+        );
+    }
+    // It needs no features to compile, so not the crate that turns them on either.
+    cargo(root, &["test", "-p", "demo-package-org_example_plain"]);
 }
 
 #[test]
