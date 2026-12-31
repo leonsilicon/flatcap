@@ -2251,20 +2251,6 @@ impl Planner<'_> {
     /// its folder to packagesDir.
     fn library(&self, packages: &[usize], imports: &[Import], up: &str) -> String {
         let mut out = self.opening();
-        for import in imports {
-            let module = &self.plan.packages[import.package].module;
-            let Some(part) = self.part(import.package) else {
-                continue;
-            };
-            let condition = import.condition.as_deref();
-            let condition = condition.map(|condition| cfg(condition) + "\n");
-            out.push_str(&format!(
-                "\n{}#[allow(unused_imports)]\n{}use {}::{module};\n",
-                condition.unwrap_or_default(),
-                if import.public { "pub " } else { "" },
-                part.key.replace('-', "_")
-            ));
-        }
         // A part with one package is that package.
         let gated = up.is_empty() || packages.len() > 1;
         for package in packages.iter().map(|index| &self.plan.packages[*index]) {
@@ -2285,6 +2271,21 @@ impl Planner<'_> {
                 many => format!("not(all({}))", many.join(", ")),
             };
             out.push_str(&format!("\n{on}{}\npub mod {name} {{}}\n", cfg(&condition)));
+        }
+        // These come last, so that a package stays on its line when what it depends on changes.
+        for import in imports {
+            let module = &self.plan.packages[import.package].module;
+            let Some(part) = self.part(import.package) else {
+                continue;
+            };
+            let condition = import.condition.as_deref();
+            let condition = condition.map(|condition| cfg(condition) + "\n");
+            out.push_str(&format!(
+                "\n{}#[allow(unused_imports)]\n{}use {}::{module};\n",
+                condition.unwrap_or_default(),
+                if import.public { "pub " } else { "" },
+                part.key.replace('-', "_")
+            ));
         }
         out
     }
