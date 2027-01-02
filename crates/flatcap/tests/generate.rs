@@ -1153,6 +1153,42 @@ fn an_attribute_of_the_whole_crate_is_a_setting() {
 }
 
 #[test]
+fn unit_tests_can_have_a_main_of_their_own() {
+    let dir = root();
+    let root = dir.path();
+    settings(root, r#","split":"packages","testMain":"runner::main()""#);
+    write(
+        root,
+        "runner/Cargo.toml",
+        "[package]\nname = \"runner\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lints]\nworkspace = true\n",
+    );
+    write(root, "runner/src/lib.rs", "pub fn main() -> std::process::ExitCode {\n    println!(\"ran by hand\");\n    std::process::ExitCode::SUCCESS\n}\n");
+    let workspace =
+        read(root, "Cargo.toml") + "\n[workspace.dependencies]\nrunner = { path = \"runner\" }\n";
+    write(root, "Cargo.toml", &workspace);
+    let runner = json!({ "dev-dependencies": { "runner": "catalog:" } });
+    let tested = "#[test]\nfn is_left_out() {\n    panic!();\n}\n";
+    package(root, "a", runner, &[("+.rs", tested)]);
+    package(
+        root,
+        "b",
+        json!({}),
+        &[("+.rs", "#[test]\nfn has_the_harness() {}\n")],
+    );
+    generate(root);
+    assert_eq!(findings(root), []);
+    let manifest = |module: &str| read(root, &format!("packages/-crates/{module}/Cargo.toml"));
+    assert!(manifest("org_example_a").contains("harness = false"));
+    assert!(!manifest("org_example_b").contains("harness"));
+    let own = cargo(root, &["test", "-p", "demo-package-org_example_a"]);
+    assert!(own.contains("ran by hand"), "{own}");
+    let with = cargo(root, &["test", "-p", "demo-package-org_example_b"]);
+    assert!(with.contains("has_the_harness ... ok"), "{with}");
+    // Nothing of it is in the crate that others use.
+    cargo(root, &["check", "--workspace"]);
+}
+
+#[test]
 fn a_package_can_be_for_other_platforms() {
     let dir = root();
     let root = dir.path();

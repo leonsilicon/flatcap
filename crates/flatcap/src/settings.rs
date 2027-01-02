@@ -31,6 +31,10 @@ pub struct SharedCrate {
     pub attributes: Vec<String>,
     #[serde(default)]
     pub split: Split,
+    /// What runs the unit tests in place of Rust's harness, such as `rexc::testing::main()`: in each crate of a split with a package
+    /// that lists the crate it starts with under `dev-dependencies`.
+    #[serde(default, rename = "testMain")]
+    pub test_main: Option<String>,
 }
 
 /// How many crates Cargo compiles the packages as (README, "Several crates").

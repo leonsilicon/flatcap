@@ -620,6 +620,7 @@ fn plan_with(root: &Root, infos: &[Arc<PackageInfo>], regroup: bool) -> Option<P
     let mut planner = Planner {
         root,
         attributes: &settings.attributes,
+        test_main: settings.test_main.as_deref(),
         manifest: cargo_table(root.disk, &root.dir).unwrap_or_default(),
         plan: Plan {
             crate_name: settings.name.clone(),
@@ -678,6 +679,8 @@ struct Planner<'a> {
     root: &'a Root<'a>,
     /// Attributes of the whole crate, such as `recursion_limit = "512"`.
     attributes: &'a [String],
+    /// What runs unit tests in place of Rust's harness, such as `rexc::testing::main()`.
+    test_main: Option<&'a str>,
     /// The root Cargo.toml.
     manifest: toml::Table,
     plan: Plan,
@@ -1839,8 +1842,12 @@ impl Planner<'_> {
                 ("name", self.plan.lib_name.as_str()),
                 ("path", LIBRARY_FILE),
             ];
-            let library = library.map(|(key, value)| (key.to_string(), value.into()));
-            section(&mut out, "[lib]", &Map::from_iter(library));
+            let mut library =
+                Map::from_iter(library.map(|(key, value)| (key.to_string(), value.into())));
+            if self.test_main_of(&part.packages).is_some() {
+                library.insert("harness".into(), false.into());
+            }
+            section(&mut out, "[lib]", &library);
             section(&mut out, "[features]", &features);
             dependency_sections(&mut out, &own_tables);
             self.lint_sections(&mut out);
@@ -2169,6 +2176,23 @@ impl Planner<'_> {
             .collect()
     }
 
+    /// What runs the unit tests of a crate with these packages, if it isn't Rust's harness: the setting, where a package's tests have
+    /// the crate that it is from.
+    fn test_main_of(&self, packages: &[usize]) -> Option<&str> {
+        let main = self.test_main?;
+        let from = main.trim_start_matches("::").split("::").next()?;
+        let is_listed = |dep: &Dep| match &dep.source {
+            Source::External(key) => {
+                dep.table == Table::Dev && dep.platform.is_none() && key.replace('-', "_") == from
+            }
+            Source::Package(_) => false,
+        };
+        let mut deps = packages
+            .iter()
+            .flat_map(|index| &self.plan.packages[*index].deps);
+        deps.any(is_listed).then_some(main)
+    }
+
     /// The attributes that every generated root file starts with.
     fn opening(&self) -> String {
         let attributes = self.attributes.iter().map(|text| format!("#![{text}]\n"));
@@ -2271,6 +2295,11 @@ impl Planner<'_> {
                 many => format!("not(all({}))", many.join(", ")),
             };
             out.push_str(&format!("\n{on}{}\npub mod {name} {{}}\n", cfg(&condition)));
+        }
+        if let Some(main) = self.test_main_of(packages) {
+            out.push_str(&format!(
+                "\n#[cfg(test)]\nfn main() -> impl std::process::Termination {{\n    {main}\n}}\n"
+            ));
         }
         // These come last, so that a package stays on its line when what it depends on changes.
         for import in imports {

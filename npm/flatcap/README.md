@@ -322,6 +322,15 @@ and its features, re-exports the others, and has the programs and the tests in `
 the names in logs do not change either. More crates mean less to compile after a change, and more work for Cargo in each
 build, so measure what is best for your project. `Cargo.lock` lists them all.
 
+**A `main` for unit tests.** `testMain` replaces Rust's test harness in the crates of a split:
+
+```json
+{ "flatcap": { "crate": { "name": "demo", "split": "packages", "testMain": "rexc::testing::main()" } } }
+```
+
+Each crate with a package that lists `rexc`, the crate the expression starts with, under `dev-dependencies` gets `harness = false` and a `main`
+that returns it. Rust then leaves every `#[test]` out of those crates without a word, so use this only where something else runs them.
+
 A crate with one package lists what `package.json` does, and only what is optional there is optional. In one with more,
 each package is a feature that turns on what it needs. Both take in other packages by name, and only those they list.
 
